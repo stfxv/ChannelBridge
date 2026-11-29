@@ -25,6 +25,9 @@ cp tools/rust-style/Cargo.toml tools/rust-style/Cargo.lock \
     tools/rust-style/README.md "$stage/tools/rust-style/"
 ditto --norsrc --noextattr --noacl tools/rust-style/src "$stage/tools/rust-style/src"
 ditto --norsrc --noextattr --noacl tools/rust-style/tests "$stage/tools/rust-style/tests"
+mkdir -p "$stage/verification"
+cp verification/Audio.lean verification/Control.lean verification/README.md \
+    verification/lean-toolchain "$stage/verification/"
 cp packaging/Rust-*.plist "$stage/packaging/"
 cp packaging/assets/AppIcon.png "$stage/packaging/assets/"
 (cd "$stage"; cargo vendor --locked --respect-source-config --sync "$CHANNELBRIDGE_ROOT/tools/rust-style/Cargo.toml" --manifest-path "$CHANNELBRIDGE_ROOT/Cargo.toml" rust-vendor > .cargo/config.toml)

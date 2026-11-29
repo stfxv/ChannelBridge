@@ -5,6 +5,9 @@ scripts, original ChannelBridge icon, verification programs and locked dependenc
 sources. It excludes the legacy Go application and BlackHole implementation.
 The project is GPL-3.0-only; see LICENSE and THIRD_PARTY_RUST.md.
 
+The archive includes the Lean 4 models and their pinned toolchain. See
+[the verification instructions](verification/README.md) to run the proofs.
+
 Rust 1.98.1 and Apple's command-line developer tools are prerequisites. The
 minimum supported Rust version is 1.85.0. Build on an Apple Silicon Mac with the
 `aarch64-apple-darwin` Rust target. The minimum deployment target is macOS 13.
