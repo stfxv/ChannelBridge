@@ -1,0 +1,270 @@
+import Std.Tactic.BVDecide
+import Lean.Elab.Tactic.Omega
+
+set_option warningAsError true
+
+namespace ChannelBridge.Control
+
+-- routing.rs: field widths and positions match the atomic routing word.
+def encodeRouting (left right : BitVec 9) (mode : BitVec 2) (muted overview sending : BitVec 1)
+    (generation : BitVec 41) : BitVec 64 :=
+  left.zeroExtend 64 ||| (right.zeroExtend 64 <<< 9) ||| (mode.zeroExtend 64 <<< 18) |||
+    (muted.zeroExtend 64 <<< 20) ||| (overview.zeroExtend 64 <<< 21) |||
+    (sending.zeroExtend 64 <<< 22) ||| (generation.zeroExtend 64 <<< 23)
+
+theorem routing_fields_round_trip (left right : BitVec 9) (mode : BitVec 2)
+    (muted overview sending : BitVec 1) (generation : BitVec 41) :
+    let word := encodeRouting left right mode muted overview sending generation
+    word.truncate 9 = left ∧ (word >>> 9).truncate 9 = right ∧
+    (word >>> 18).truncate 2 = mode ∧ (word >>> 20).truncate 1 = muted ∧
+    (word >>> 21).truncate 1 = overview ∧ (word >>> 22).truncate 1 = sending ∧
+    (word >>> 23).truncate 41 = generation := by
+  dsimp [encodeRouting]
+  bv_decide
+
+def advanceGeneration (generation : Nat) : Option Nat :=
+  if generation + 1 ≤ 2 ^ 41 - 1 then some (generation + 1) else none
+
+theorem advance_never_reuses_generation (current next : Nat)
+    (advanced : advanceGeneration current = some next) :
+    current < next ∧ next ≤ 2 ^ 41 - 1 := by
+  unfold advanceGeneration at advanced
+  split at advanced
+  · have equal := Option.some.inj advanced
+    omega
+  · contradiction
+
+-- callback_gate.rs: acquisition and the transition to permanent failure both
+-- update the same atomic. The owner alone publishes completion.
+inductive CallbackState
+  | idle | running | failed
+  deriving DecidableEq
+
+def tryEnter : CallbackState → Option CallbackState
+  | .idle => some .running
+  | _ => none
+
+def finish (state : CallbackState) (panicked : Bool) : CallbackState :=
+  match state with
+  | .running => if panicked then .failed else .idle
+  | _ => state
+
+inductive CallbackEvent
+  | enter
+  | finish (panicked : Bool)
+
+def callbackStep (state : CallbackState) : CallbackEvent → CallbackState
+  | .enter => (tryEnter state).getD state
+  | .finish panicked => finish state panicked
+
+theorem concurrent_entry_is_rejected (prior next : CallbackState)
+    (entered : tryEnter prior = some next) : tryEnter next = none := by
+  cases prior <;> cases next <;> simp_all [tryEnter]
+
+theorem failed_callback_stays_failed (events : List CallbackEvent) :
+    events.foldl callbackStep (finish .running true) = .failed := by
+  induction events with
+  | nil => rfl
+  | cons event events ih => cases event <;> exact ih
+
+-- The old adapter read failed before acquiring busy. That prior read can
+-- authorize entry after the first owner records the panic and releases busy.
+structure LegacyGate where
+  busy : Bool
+  failed : Bool
+
+def legacyMayEnter (checked : LegacyGate) (acquired : LegacyGate) : Bool :=
+  !checked.failed && !acquired.busy
+
+theorem legacy_callback_race :
+    legacyMayEnter ⟨true, false⟩ ⟨false, true⟩ = true ∧ tryEnter .failed = none := by decide
+
+-- io.rs: the registration counts invocations until HAL deregistration and
+-- discards the context only after closing admission and observing quiescence.
+structure Admission where
+  closed : Bool
+  active : Nat
+
+def admit (state : Admission) : Option Admission :=
+  if state.closed then none else some { state with active := state.active + 1 }
+
+def canFree (state : Admission) (destroyed : Bool) : Bool :=
+  state.closed && destroyed && (state.active == 0)
+
+theorem closed_registration_rejects_late_callbacks (state : Admission) :
+    admit { state with closed := true } = none := by rfl
+
+theorem free_registration_requires_quiescent_deregistration (state : Admission)
+    (destroyed : Bool) (freed : canFree state destroyed = true) :
+    state.closed = true ∧ destroyed = true ∧ state.active = 0 := by
+  simpa [canFree, and_assoc] using freed
+
+-- worker.rs: Start replaces the latest manual intent without clearing Stop.
+inductive ManualIntent
+  | start | stop
+  deriving DecidableEq
+
+structure Mailbox where
+  manual : Option ManualIntent
+  stopFence : Bool
+
+def signal (mailbox : Mailbox) : ManualIntent → Mailbox
+  | .start => { mailbox with manual := some .start }
+  | .stop => ⟨some .stop, true⟩
+
+def take (mailbox : Mailbox) : Mailbox × Option ManualIntent :=
+  ({ mailbox with manual := none }, mailbox.manual)
+
+def clearFence (mailbox : Mailbox) (retired : Bool) : Mailbox :=
+  if retired && mailbox.manual.isNone then { mailbox with stopFence := false } else mailbox
+
+theorem stop_fence_survives_a_coalesced_start (mailbox : Mailbox) :
+    let (after, intent) := take (signal (signal mailbox .stop) .start)
+    after.stopFence = true ∧ intent = some .start := by
+  simp [take, signal]
+
+theorem newer_manual_intent_preserves_stop_fence (mailbox : Mailbox)
+    (retired : Bool) (intent : ManualIntent) :
+    clearFence (signal mailbox intent) retired = signal mailbox intent := by
+  cases intent <;> simp [clearFence, signal]
+
+theorem unretired_audio_preserves_stop_fence (mailbox : Mailbox) :
+    clearFence mailbox false = mailbox := by
+  rfl
+
+-- output.rs: the final observation rejects stopped and retired output.
+def publishOutput (blocked : Bool) (rendered current : Nat) : Bool :=
+  !blocked && (rendered == current)
+
+theorem stopped_or_obsolete_output_is_silent (blocked : Bool) (rendered current : Nat)
+    (rejected : blocked = true ∨ rendered ≠ current) :
+    publishOutput blocked rendered current = false := by
+  rcases rejected with stopped | obsolete <;> simp [publishOutput, *]
+
+-- controller.rs: projection at command and tick boundaries. Cold startup
+-- has no pending negotiation, no session, and no send intent.
+structure Lifecycle where
+  permission : Bool
+  suspended : Bool
+  quitting : Bool
+  teardownFailed : Bool
+  pending : Bool
+  session : Bool
+  wantedSend : Bool
+
+def Lifecycle.eligible (state : Lifecycle) : Bool :=
+  state.permission && !state.suspended && !state.quitting && !state.teardownFailed
+
+def Lifecycle.valid (state : Lifecycle) : Prop :=
+  (state.pending = true → state.eligible = true ∧ state.session = false) ∧
+  (state.session = true → state.eligible = true ∧ state.pending = false)
+
+def Lifecycle.disconnect (state : Lifecycle) : Lifecycle :=
+  { state with pending := false, session := false }
+
+inductive ControlEvent
+  | negotiate | openSession | deviceChanged | sleep | retry | teardownFailure | quit
+  | permission (allowed : Bool)
+  | wake (autoSend : Bool)
+  | reconnect (autoSend : Bool)
+  | manual (intent : ManualIntent)
+
+def Lifecycle.transition (state : Lifecycle) : ControlEvent → Lifecycle
+  | .negotiate =>
+    if state.eligible && !state.session then { state with pending := true } else state
+  | .openSession =>
+    if state.eligible && state.pending then { state with pending := false, session := true }
+    else state
+  | .deviceChanged | .retry => state.disconnect
+  | .sleep => { state.disconnect with suspended := true }
+  | .teardownFailure => { state.disconnect with teardownFailed := true }
+  | .quit => { state.disconnect with quitting := true, wantedSend := false }
+  | .permission false => { state.disconnect with permission := false }
+  | .permission true => { state with permission := true }
+  | .wake autoSend =>
+    { state.disconnect with suspended := false, wantedSend := state.wantedSend || autoSend }
+  | .reconnect autoSend => { state with wantedSend := state.wantedSend || autoSend }
+  | .manual intent => { state with wantedSend := decide (intent = .start) }
+
+def Lifecycle.step (state : Lifecycle) (event : ControlEvent) : Lifecycle :=
+  if state.quitting then state else state.transition event
+
+theorem lifecycle_step_keeps_audio_eligible (state : Lifecycle) (event : ControlEvent)
+    (valid : state.valid) : (state.step event).valid := by
+  unfold Lifecycle.step
+  split
+  · exact valid
+  cases event with
+  | permission allowed =>
+    cases allowed <;> simp [Lifecycle.transition, Lifecycle.disconnect, Lifecycle.valid,
+      Lifecycle.eligible] at * <;> grind
+  | negotiate | openSession =>
+    simp only [Lifecycle.transition]
+    split <;> simp_all [Lifecycle.valid, Lifecycle.eligible] <;> grind
+  | _ => simp_all [Lifecycle.transition, Lifecycle.disconnect, Lifecycle.valid, Lifecycle.eligible]
+
+theorem lifecycle_is_safe_for_event_sequences (state : Lifecycle) (events : List ControlEvent)
+    (valid : state.valid) : (events.foldl Lifecycle.step state).valid := by
+  induction events generalizing state with
+  | nil => exact valid
+  | cons event events ih =>
+    exact ih (state.step event) (lifecycle_step_keeps_audio_eligible state event valid)
+
+theorem wake_retires_old_session (state : Lifecycle) (autoSend : Bool)
+    (running : state.quitting = false) :
+    (state.step (.wake autoSend)).session = false ∧
+    (state.step (.wake autoSend)).pending = false := by
+  simp [Lifecycle.step, Lifecycle.transition, Lifecycle.disconnect, running]
+
+theorem same_turn_manual_stop_wins (state : Lifecycle) (wakeAuto reconnectAuto : Bool)
+    (running : state.quitting = false) :
+    (((state.step (.wake wakeAuto)).step (.reconnect reconnectAuto)).step
+      (.manual .stop)).wantedSend = false := by
+  simp [Lifecycle.step, Lifecycle.transition, Lifecycle.disconnect, running]
+
+theorem quit_seals_the_lifecycle (state : Lifecycle) (event : ControlEvent) :
+    (state.step .quit).step event = state.step .quit := by
+  cases h : state.quitting <;>
+    simp [Lifecycle.step, Lifecycle.transition, Lifecycle.disconnect, h]
+
+-- plugin/state.rs: stale HAL replies must leave the active request alone.
+structure Request where
+  action : Nat
+  rate : Nat
+
+structure RateState where
+  rate : Nat
+  generation : Nat
+  pending : Option Request
+
+def settleRate (state : RateState) (action started : Nat) (perform : Bool) : RateState :=
+  match state.pending with
+  | some request =>
+    if request.action = action then
+      if perform && started == 0 then ⟨request.rate, state.generation + 1, none⟩
+      else { state with pending := none }
+    else state
+  | none => state
+
+theorem stale_rate_reply_preserves_request (state : RateState) (request : Request)
+    (action started : Nat) (perform : Bool) (pending : state.pending = some request)
+    (stale : request.action ≠ action) : settleRate state action started perform = state := by
+  simp [settleRate, pending, stale]
+
+theorem active_clients_prevent_rate_change (state : RateState) (action started : Nat)
+    (active : started ≠ 0) :
+    (settleRate state action started true).rate = state.rate ∧
+    (settleRate state action started true).generation = state.generation := by
+  unfold settleRate
+  split
+  · split <;> simp [active]
+  · simp
+
+theorem matching_quiescent_request_changes_rate_once (state : RateState) (request : Request)
+    (pending : state.pending = some request) :
+    let settled := settleRate state request.action 0 true
+    settled.rate = request.rate ∧ settled.generation = state.generation + 1 ∧
+    settleRate settled request.action 0 true = settled := by
+  simp [settleRate, pending]
+
+end ChannelBridge.Control

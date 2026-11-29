@@ -102,11 +102,11 @@ impl CaptureProcessor {
         }
         report.unavailable_channel = !selection.available(channels);
         let valid = timestamp.filter(|stamp| {
-            FramePosition::from_integer(stamp.frame).is_some()
-                && stamp
-                    .frame
-                    .checked_add(frames as u64)
-                    .is_some_and(|end| end <= FramePosition::MAX_EXACT)
+            stamp
+                .frame
+                .checked_add((frames - 1) as u64)
+                .and_then(FramePosition::from_integer)
+                .is_some()
         });
         if let Some(stamp) = valid {
             if self
@@ -153,7 +153,7 @@ impl CaptureProcessor {
                 Mode::Stereo => StereoFrame::new(left, sample(index, selection.right())),
                 Mode::Mix => {
                     let right = frame::finite(sample(index, selection.right()));
-                    let mixed = frame::finite(left) * 0.5 + right * 0.5;
+                    let mixed = frame::finite(left).midpoint(right);
                     StereoFrame::new(mixed, mixed)
                 }
             };
@@ -183,6 +183,111 @@ mod tests {
     use crate::fifo;
     use crate::meters;
     use crate::routing::Selection;
+
+    #[test]
+    fn capture_preserves_pcm_bits_and_rounds_mix_once() {
+        let selection = Selection::new(1, 2, Mode::Stereo, false)
+            .expect("both fixture channels fit the selection encoding");
+        let routing = Arc::new(AtomicRouting::new(selection));
+        let (meters, _) = meters::meter_bank(2, 48_000).expect("fixture has two channels");
+        let (producer, mut consumer) = fifo::stereo_queue(16).expect("power-of-two capacity");
+        let mut capture =
+            CaptureProcessor::new(Arc::clone(&routing), meters, producer, 48_000, 48_000)
+                .expect("fixture rates are nonzero");
+        let smallest = f32::from_bits(1);
+        let cases = [
+            [smallest, smallest, smallest],
+            [-smallest, -smallest, -smallest],
+            [smallest, f32::from_bits(2), f32::from_bits(2)],
+            [smallest, 0.0, 0.0],
+            [smallest, -smallest, 0.0],
+            [f32::MAX, f32::MAX, f32::MAX],
+            [f32::MAX, -f32::MAX, 0.0],
+            [0.25, -0.75, -0.25],
+            [-0.0, 0.0, 0.0],
+            [-0.0, -0.0, -0.0],
+        ];
+        for (block, mode) in [Mode::Stereo, Mode::Mono, Mode::Mix]
+            .into_iter()
+            .enumerate()
+        {
+            let selection = Selection::new(1, 2, mode, false).expect("valid fixture selection");
+            let route = routing
+                .configure(
+                    selection, /* sending */ true, /* overview */ false,
+                )
+                .expect("fixture has generation space");
+            let start = (block * cases.len()) as u64;
+            let report = capture.process(
+                cases.len(),
+                2,
+                start,
+                Some(CaptureTimestamp {
+                    frame: start,
+                    host_tick: start,
+                }),
+                |frame, channel| cases[frame][channel],
+            );
+            assert_eq!(report.written, cases.len());
+            let mut output = cases.map(|_| StereoFrame::SILENCE);
+            assert_eq!(
+                consumer
+                    .pop_generation(&mut output, route.generation)
+                    .received,
+                cases.len()
+            );
+            for (frame, [left, right, mixed]) in output.into_iter().zip(cases) {
+                let expected = match mode {
+                    Mode::Stereo => [left, right],
+                    Mode::Mono => [left, left],
+                    Mode::Mix => [mixed, mixed],
+                };
+                assert_eq!(
+                    [frame.left.to_bits(), frame.right.to_bits()],
+                    expected.map(f32::to_bits),
+                    "{mode:?} input bits {:08x}, {:08x}",
+                    left.to_bits(),
+                    right.to_bits()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn capture_accepts_the_last_frame_and_rejects_spans_beyond_it() {
+        let selection = Selection::new(1, 1, Mode::Mono, false).expect("valid fixture selection");
+        let routing = Arc::new(AtomicRouting::new(selection));
+        let started = routing
+            .configure(
+                selection, /* sending */ true, /* overview */ false,
+            )
+            .expect("fixture has generation space");
+        let (meters, _) = meters::meter_bank(1, 48_000).expect("fixture has one channel");
+        let (producer, mut consumer) = fifo::stereo_queue(4).expect("power-of-two capacity");
+        let mut capture = CaptureProcessor::new(routing, meters, producer, 48_000, 48_000)
+            .expect("fixture rates are nonzero");
+        let stamp = CaptureTimestamp {
+            frame: FramePosition::MAX_EXACT,
+            host_tick: 0,
+        };
+        let report = capture.process(1, 1, 0, Some(stamp), |_, _| -0.5);
+        assert!(!report.invalid_clock);
+        assert_eq!(report.written, 1);
+        let mut output = [StereoFrame::SILENCE];
+        assert_eq!(
+            consumer
+                .pop_generation(&mut output, started.generation)
+                .received,
+            1
+        );
+        assert_eq!(output, [StereoFrame::new(-0.5, -0.5)]);
+
+        let outside = capture.process(2, 1, 1, Some(stamp), |_, _| -0.5);
+        assert!(outside.invalid_clock);
+        assert_eq!(outside.written, 0);
+        assert_eq!(consumer.available(), 0);
+    }
+
     #[test]
     fn preview_meters_remain_live_and_modes_keep_channels_coherent() {
         let selection = Selection::new(2, 3, Mode::Stereo, true)

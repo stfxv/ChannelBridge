@@ -1,5 +1,6 @@
 //! Native virtual-output buffer adapter; no device registration or rate changes.
 use crate::buffers;
+use crate::callback_gate::CallbackGate;
 use crate::source_clock::SourceClock;
 use channelbridge_audio::StereoFrame;
 use channelbridge_audio::output_processor::OutputProcessor;
@@ -9,7 +10,6 @@ use std::cell::UnsafeCell;
 use std::panic;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
@@ -23,8 +23,7 @@ pub struct OutputCallback {
     state: UnsafeCell<State>,
     routing: Arc<AtomicRouting>,
     pub(crate) output_gate: channelbridge_core::worker::OutputGate,
-    busy: AtomicBool,
-    failed: AtomicBool,
+    gate: CallbackGate,
     callbacks: AtomicU64,
     accepted_frames: AtomicU64,
     rejected: AtomicU64,
@@ -43,12 +42,6 @@ pub struct OutputCallback {
 // SAFETY: State is Send and accessed only under the single-attempt exclusive
 // gate. Control code cannot obtain a reference to State; other fields are atomic.
 unsafe impl Sync for OutputCallback {}
-struct Gate<'gate>(&'gate AtomicBool);
-impl Drop for Gate<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
 #[derive(Debug, Clone, Copy)]
 pub struct OutputStats {
     pub callbacks: u64,
@@ -85,8 +78,7 @@ impl OutputCallback {
             }),
             routing,
             output_gate: Default::default(),
-            busy: AtomicBool::new(false),
-            failed: AtomicBool::new(false),
+            gate: CallbackGate::default(),
             callbacks: AtomicU64::new(0),
             accepted_frames: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
@@ -131,7 +123,7 @@ impl OutputCallback {
             buffered_target: self.buffered_target.load(Ordering::Acquire),
             correction_ppm: correction.is_finite().then_some(correction),
             peak: peak.iter().all(|value| value.is_finite()).then_some(peak),
-            failed: self.failed.load(Ordering::Acquire),
+            failed: self.gate.failed(),
         }
     }
     /// # Safety
@@ -149,18 +141,11 @@ impl OutputCallback {
             return;
         };
         output.fill([0.0; 2]);
-        if self.failed.load(Ordering::Acquire)
-            || self
-                .busy
-                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .is_err()
-        {
+        let Some(mut invocation) = self.gate.try_enter() else {
             self.rejected.fetch_add(1, Ordering::Relaxed);
             return;
-        }
-        let _gate = Gate(&self.busy);
-        // Defense in depth under panic=unwind. A panic permanently disables
-        // processor reuse; the gate remains valid and releases during unwinding.
+        };
+        // The invocation publishes permanent failure before releasing processor ownership.
         let result = panic::catch_unwind(AssertUnwindSafe(|| {
             let route = self.routing.load();
             // SAFETY: this callback owns the state gate, including across unwind.
@@ -234,7 +219,7 @@ impl OutputCallback {
         if result.is_err() {
             output.fill([0.0; 2]);
             self.peak.store(0, Ordering::Release);
-            self.failed.store(true, Ordering::Release);
+            invocation.mark_failed();
             self.rejected.fetch_add(1, Ordering::Relaxed);
         } else {
             self.accepted_frames
@@ -603,13 +588,13 @@ pub(crate) mod tests {
             callback.process(&mut buffer, None);
         }
         assert!((samples[511][0] - 0.5).abs() < 0.0001);
-        callback.busy.store(true, Ordering::Release);
+        let invocation = callback.gate.try_enter().expect("fixture gate is idle");
         // SAFETY: The fixture owns the complete stereo descriptor and exclusively
         // borrows its samples for this call.
         unsafe {
             callback.process(&mut buffer, None);
         }
-        callback.busy.store(false, Ordering::Release);
+        drop(invocation);
         assert!(samples.iter().all(|frame| *frame == [0.0; 2]));
         assert_eq!(callback.stats().rejected, 1);
         assert!(!callback.stats().failed);

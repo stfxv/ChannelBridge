@@ -97,6 +97,28 @@ impl DriverAudio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timeline_preserves_finite_pcm_bits_across_wrap() {
+        let audio = DriverAudio::new(8).expect("power-of-two timeline capacity");
+        let bits = [
+            [0x8000_0000, 0x0000_0000],
+            [0x0000_0001, 0x8000_0002],
+            [0x007f_ffff, 0x8080_0000],
+            [0x3e80_0001, 0xbf00_0001],
+            [0x7f7f_ffff, 0xff7f_ffff],
+        ];
+        let input =
+            bits.map(|[left, right]| StereoFrame::new(f32::from_bits(left), f32::from_bits(right)));
+        let mut output = bits.map(|_| StereoFrame::SILENCE);
+        assert_eq!(audio.write(14.25, &input).valid, input.len());
+        assert_eq!(audio.read(14.5, &mut output).valid, output.len());
+        assert_eq!(
+            output.map(|frame| [frame.left.to_bits(), frame.right.to_bits()]),
+            bits
+        );
+    }
+
     #[test]
     fn shortage_and_epoch_statistics_are_visible() {
         let audio =
