@@ -1,0 +1,55 @@
+# ChannelBridge formal verification
+
+Run the proofs from the repository root with Lean 4.36.0. The
+`lean-toolchain` file selects that version when using Elan.
+
+```sh
+cd verification
+lean Audio.lean && lean Control.lean
+```
+
+Run the repository's Rust checks from its root with the Rust toolchain
+specified in `rust-toolchain.toml`.
+
+```sh
+bash scripts/test.sh
+```
+
+## Coverage
+
+| Lean file | Rust operations modeled | Properties |
+| --- | --- | --- |
+| `Audio.lean` | `capture_processor.rs`, `frame.rs`, `buffers.rs`, and `source_clock.rs` | Finite PCM payloads survive packing unchanged. Identical subnormal samples retain their value under midpoint rounding. Accepted input spans and interleaved lane indices stay in bounds. Empty input preserves the previous clock observation. |
+| `Audio.lean` | `fifo.rs`, `timeline_ring.rs`, and `meters.rs` | Wrapped cursors preserve occupancy and ring indices. FIFO writes respect capacity and reads preserve future generations. An unchanged even publication sequence pins each field under the stated Acquire/Release assumptions. Timeline reads require the matching generation and frame. |
+| `Audio.lean` | `resample.rs`, `output_processor.rs`, `device_clock.rs`, `drift.rs`, and `output.rs` | Filter taps stay inside live history. The startup reserve and one capture packet fit prepared history. Virtual timestamps select the latest complete period. Exact-arithmetic models bound phase advance and drift slew. The mute ramp reaches zero within 64 frames. |
+| `Control.lean` | `routing.rs`, `callback_gate.rs`, `io.rs`, `worker.rs`, and `controller.rs` | Routing fields round-trip and generations advance without reuse. Failed callbacks stay closed. Releasing a registration requires closed admission, successful deregistration, and zero active callbacks. The Stop fence survives a coalesced Start until the old route is retired. Sleep, Wake, permission changes, and Quit preserve session eligibility. Manual Stop wins over automatic recovery within one worker turn. |
+| `Control.lean` | `driver/src/plugin/state.rs` and `output.rs` | Stale HAL rate replies preserve the active request. A matching request changes the rate at most once during quiescence. The output adapter silences a block when its final check sees a Stop fence or a different generation. |
+
+The models describe the named operations and their invariants at the atomic
+or command boundaries shown in code. Natural-number counter proofs assume
+ownership of the SPSC endpoints. The sequence proof assumes Rust's
+Acquire/Release synchronization. Loom checks the timeline and meter
+publication operations in Rust. The proofs use exact arithmetic for the phase,
+correction, and subnormal midpoint models. The Rust regression, response grid,
+and packet schedule tests exercise the actual floating-point operations.
+
+The bit-exact checks cover finite PCM selection and transport through the
+capture FIFO and driver timeline. Mixing, resampling, and gain changes have
+their own audio expectations. Physical devices, host callback lifetimes, and
+end-to-end hardware timing require the tests described in `RUST_HAL_TEST.md`.
+
+## Regression evidence
+
+The review started from `6774ddf307498fe6e39480f4798ba31741242dfb`. The
+proofs describe the fixes in the same working tree. The old callback can
+observe a healthy flag, wait while the first callback fails, and then acquire
+the separate busy flag. `legacy_callback_race` records that ordering. The old
+mix formula loses two identical smallest subnormals by rounding each half
+before adding. `separate_halves_lose_the_smallest_subnormal` records that
+counterexample.
+
+The capture regression tests also exercise the last exact frame and an empty
+buffer following an invalid timestamp. The PCM transfer tests compare integer
+bit patterns, including signed zeros, subnormals, and the largest finite
+values. Recheck the model against the Rust implementation when a covered
+operation changes.

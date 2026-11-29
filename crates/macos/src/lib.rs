@@ -2,6 +2,8 @@
 #[cfg(target_os = "macos")]
 pub mod buffers;
 #[cfg(target_os = "macos")]
+mod callback_gate;
+#[cfg(target_os = "macos")]
 pub mod devices;
 #[cfg(target_os = "macos")]
 pub mod loopback;

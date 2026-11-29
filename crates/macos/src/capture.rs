@@ -1,6 +1,7 @@
 //! Native input callback adapter. Registration and device lifecycle are separate.
 use crate::buffers::CaptureLayout;
 use crate::buffers::InputBuffers;
+use crate::callback_gate::CallbackGate;
 use crate::source_clock::SourceClock;
 use channelbridge_audio::FramePosition;
 use channelbridge_audio::capture_processor::CaptureProcessor;
@@ -10,7 +11,6 @@ use std::cell::UnsafeCell;
 use std::panic;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
@@ -20,8 +20,7 @@ pub struct CaptureCallback {
     source_clock: Arc<SourceClock>,
     layout: CaptureLayout,
     processor: UnsafeCell<CaptureProcessor>,
-    busy: AtomicBool,
-    failed: AtomicBool,
+    gate: CallbackGate,
     callbacks: AtomicU64,
     accepted_frames: AtomicU64,
     rejected: AtomicU64,
@@ -50,12 +49,6 @@ pub struct CaptureStats {
     pub source_speed: Option<f64>,
     pub failed: bool,
 }
-struct Gate<'gate>(&'gate AtomicBool);
-impl Drop for Gate<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
 impl CaptureCallback {
     #[must_use]
     pub fn new(layout: CaptureLayout, processor: CaptureProcessor) -> Self {
@@ -63,8 +56,7 @@ impl CaptureCallback {
             source_clock: Arc::new(SourceClock::default()),
             layout,
             processor: UnsafeCell::new(processor),
-            busy: AtomicBool::new(false),
-            failed: AtomicBool::new(false),
+            gate: CallbackGate::default(),
             callbacks: AtomicU64::new(0),
             accepted_frames: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
@@ -93,7 +85,7 @@ impl CaptureCallback {
             unavailable_channel: self.unavailable_channel.load(Ordering::Acquire),
             clock_generation: clock.map(|(generation, _)| generation),
             source_speed: clock.and_then(|(_, speed)| speed),
-            failed: self.failed.load(Ordering::Acquire),
+            failed: self.gate.failed(),
         }
     }
     /// # Safety
@@ -107,18 +99,11 @@ impl CaptureCallback {
         input_time: *const AudioTimestamp,
     ) {
         self.callbacks.fetch_add(1, Ordering::Relaxed);
-        if self.failed.load(Ordering::Acquire)
-            || self
-                .busy
-                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .is_err()
-        {
+        let Some(mut invocation) = self.gate.try_enter() else {
             self.rejected.fetch_add(1, Ordering::Relaxed);
             return;
-        }
-        let _gate = Gate(&self.busy);
-        // Defense in depth under panic=unwind. A panic permanently disables
-        // processor reuse; the gate remains valid and releases during unwinding.
+        };
+        // The invocation publishes permanent failure before releasing processor ownership.
         let result = panic::catch_unwind(AssertUnwindSafe(|| {
             if now.is_null() {
                 return false;
@@ -133,6 +118,9 @@ impl CaptureCallback {
             let Ok(buffers) = (unsafe { InputBuffers::from_raw(input, &self.layout) }) else {
                 return false;
             };
+            if buffers.frames() == 0 {
+                return true;
+            }
             let timestamp = if input_time.is_null() {
                 None
             } else {
@@ -190,7 +178,7 @@ impl CaptureCallback {
                 self.rejected.fetch_add(1, Ordering::Relaxed);
             }
             Err(_) => {
-                self.failed.store(true, Ordering::Release);
+                invocation.mark_failed();
                 self.rejected.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -294,13 +282,13 @@ mod tests {
                 .all(|frame| *frame == StereoFrame::new(-0.5, 0.25))
         );
         // A nested/concurrent invocation returns immediately without touching DSP.
-        callback.busy.store(true, Ordering::Release);
+        let invocation = callback.gate.try_enter().expect("fixture gate is idle");
         // SAFETY: The fixture owns the complete input descriptor, samples and timestamps
         // throughout this call.
         unsafe {
             callback.process(&input, &now, &stamp);
         }
-        callback.busy.store(false, Ordering::Release);
+        drop(invocation);
         assert_eq!(callback.stats().rejected, 1);
         assert_eq!(callback.stats().written, 64);
         assert_eq!(callback.stats().accepted_frames, 128);
@@ -313,7 +301,7 @@ mod tests {
         }
         assert_eq!(callback.stats().rejected, 2);
         assert!(!callback.stats().failed);
-        assert!(!callback.busy.load(Ordering::Acquire));
+        assert!(callback.gate.try_enter().is_some());
         // An unavailable saved channel is distinct from malformed callbacks.
         routing
             .configure(
@@ -349,6 +337,18 @@ mod tests {
                 "valid capture timestamps established a clock generation before the discontinuity"
             ) > generation
         );
+        let empty = AudioBufferList {
+            count: 1,
+            buffers: [AudioBuffer {
+                channels: 2,
+                byte_size: 0,
+                data: std::ptr::null_mut(),
+            }],
+        };
+        // SAFETY: The empty descriptor has no payload and now is readable.
+        unsafe { callback.process(&empty, &now, std::ptr::null()) };
+        assert_eq!(callback.stats().source_speed, None);
+        assert_eq!(callback.stats().accepted_frames, 128);
         assert!(!callback.stats().failed);
     }
 }
