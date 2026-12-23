@@ -457,6 +457,105 @@ mod tests {
         );
     }
     #[test]
+    fn listener_hears_no_gap_when_a_capture_callback_is_late() {
+        const LEVEL: [f32; 2] = [0.25, -0.5];
+        const LATE_SECONDS: f64 = 0.006;
+        const OUTPUT_FRAMES: usize = 64;
+        let stereo_buffer = |samples: &mut [[f32; 2]]| hal_abi::AudioBufferList {
+            count: 1,
+            buffers: [hal_abi::AudioBuffer {
+                channels: 2,
+                byte_size: size_of_val(samples) as u32,
+                data: samples.as_mut_ptr().cast(),
+            }],
+        };
+        let selection =
+            Selection::new(1, 2, Mode::Stereo, false).expect("channels one and two are encodable");
+        let mut gaps = Vec::new();
+        for (rate, packet) in [
+            (48_000, 64),
+            (48_000, 128),
+            (48_000, 256),
+            (48_000, 512),
+            (48_000, 1024),
+            (48_000, 4096),
+            (44_100, 512),
+            (96_000, 512),
+        ] {
+            let rate = f64::from(rate);
+            let format = StreamFormat {
+                sample_rate: rate,
+                format_id: hal_abi::fourcc(b"lpcm"),
+                format_flags: 9,
+                bytes_per_packet: 8,
+                frames_per_packet: 1,
+                bytes_per_frame: 8,
+                channels_per_frame: 2,
+                bits_per_channel: 32,
+                reserved: 0,
+            };
+            let session =
+                PreparedSession::from_formats(&[format], &[format], selection, 1_000_000_000)
+                    .expect("matching native stereo formats are supported");
+            session
+                .routing
+                .configure(
+                    selection, /* sending */ true, /* overview */ false,
+                )
+                .expect("a new route has generation space");
+            let mut incoming = vec![LEVEL; packet];
+            let input = stereo_buffer(&mut incoming);
+            let mut heard = Vec::new();
+            let mut packets = 0;
+            // Playback has started by the late packet for every packet size.
+            let late_packet = 4 + 2048 / packet;
+            let blocks = (6 * packet + 4096).div_ceil(OUTPUT_FRAMES);
+            for block in 0..blocks {
+                let now = (block * OUTPUT_FRAMES) as f64 / rate;
+                loop {
+                    let captured = ((packets + 1) * packet) as f64 / rate;
+                    let late = if packets == late_packet {
+                        LATE_SECONDS
+                    } else {
+                        0.0
+                    };
+                    if captured + late > now {
+                        break;
+                    }
+                    let time = hal_abi::AudioTimestamp {
+                        sample_time: (packets * packet) as f64,
+                        host_time: (captured * 1e9) as u64,
+                        flags: 3,
+                        ..Default::default()
+                    };
+                    // SAFETY: The descriptor covers `incoming`, which outlives the session's use
+                    // of it together with the timestamp.
+                    unsafe { session.capture.process(&input, &time, &time) };
+                    packets += 1;
+                }
+                let mut outgoing = [[0.0; 2]; OUTPUT_FRAMES];
+                let mut output = stereo_buffer(&mut outgoing);
+                // SAFETY: The descriptor covers `outgoing`, borrowed exclusively for this call.
+                unsafe { session.output.process(&mut output, None) };
+                heard.extend(outgoing);
+            }
+            let at_level = |frame: &[f32; 2]| {
+                (frame[0] - LEVEL[0]).abs() < 0.001 && (frame[1] - LEVEL[1]).abs() < 0.001
+            };
+            let started = heard
+                .iter()
+                .position(|frame| *frame != [0.0; 2])
+                .expect("the session starts playing");
+            assert!(started + 256 < late_packet * packet && late_packet < packets);
+            // The start fade and the filter's onset end well within 256 frames.
+            let steady = &heard[started + 256..];
+            if !steady.iter().all(at_level) {
+                gaps.push((rate, packet));
+            }
+        }
+        assert!(gaps.is_empty(), "gaps at (rate, packet): {gaps:?}");
+    }
+    #[test]
     fn preparation_preserves_rates_and_rejects_missing_channels() {
         let format = StreamFormat {
             sample_rate: 48000.0,
