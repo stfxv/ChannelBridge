@@ -28,6 +28,20 @@ jobs:
         run: |
           cargo test --workspace --locked
           cargo test --workspace --locked --features production
+      - name: Install the pinned Lean
+        if: matrix.rust == '1.98.1'
+        env:
+          LEAN_SHA256: 35ea8a8eba3d014feb16414610454322f6aad7679f8f0d9f09fb63754bb16e39
+        run: |
+          tag="$(sed 's/.*://' verification/lean-toolchain)"
+          release="lean-${tag#v}-darwin_aarch64"
+          curl -fsSL -o "$RUNNER_TEMP/lean.zip" "https://github.com/leanprover/lean4/releases/download/$tag/$release.zip"
+          echo "$LEAN_SHA256  $RUNNER_TEMP/lean.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/lean.zip" -d "$RUNNER_TEMP"
+          # Link only lean: its bin directory also holds a clang that would shadow Apple's.
+          mkdir "$RUNNER_TEMP/lean-bin"
+          ln -s "$RUNNER_TEMP/$release/bin/lean" "$RUNNER_TEMP/lean-bin/lean"
+          echo "$RUNNER_TEMP/lean-bin" >> "$GITHUB_PATH"
       - name: Algorithms, publication model, and Apple ABI oracle
         if: matrix.rust == '1.98.1'
         run: bash scripts/test.sh
