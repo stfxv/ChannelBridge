@@ -12,10 +12,10 @@ and `scripts/test.sh` use this Rust workspace.
 | `app` | AppKit windows, menu-bar item, input selectors/meters, microphone authorization UI, diagnostic export, and application lifecycle notifications. |
 | `core` | Saved routing policy, atomic configuration persistence, the control state machine, bounded UI commands, owned display snapshots, and diagnostic export data. No HAL calls or unsafe code. |
 | `macos` | CoreAudio device/stream inspection, rate negotiation, microphone authorization checks, IOProc ownership, native buffer adapters, and session health observations. |
-| `audio` | Channel routing, dry input metering, SPSC FIFO, source-clock estimation, windowed-sinc interpolation, drift correction, and the virtual driver's timeline ring/clock. |
-| `contract` | Production/test identifiers, supported virtual sample rates, and the versioned app/driver diagnostic protocol. No unsafe code. |
+| `audio` | Channel routing, dry input metering, SPSC FIFO, source-clock estimation, the speed that the virtual clock needs, windowed-sinc interpolation as the fallback, and the virtual driver's timeline ring and steerable clock. |
+| `contract` | Production/test identifiers, supported virtual sample rates, and the versioned protocol between app and driver. No unsafe code. |
 | `hal-abi` | Rust declarations matching the Apple HAL ABI, including stream formats, timestamps, and the driver/host function tables. |
-| `driver` | Independent HAL plug-in, properties and client lifetime, virtual clock/rate changes, and timestamped stereo transfers. It must not call the app-side CoreAudio client APIs. |
+| `driver` | Independent HAL plug-in, properties and client lifetime, the virtual clock with its speed and rate changes, and timestamped stereo transfers. It must not call the app-side CoreAudio client APIs. |
 
 The `production` feature chooses the existing production device UID, bundle IDs,
 and settings directory through `contract::DEPLOYMENT`. Test builds use separate
@@ -27,13 +27,19 @@ without silently falling back to another file.
 
 The AppKit main thread owns all UI objects and authorization prompts. It sends
 commands to `core::worker::Worker` and renders owned `Snapshot` values. It does
-not register, start, stop, or destroy audio IOProcs. A timer in common run-loop
-modes keeps snapshots updating during menu interaction.
+not register, start, stop, or destroy audio IOProcs. The worker signals a run-loop
+source after each change of its snapshot, and the main thread then shows the change,
+also during menu interaction. A timer looks once a second for a change of the
+permission whose notification was lost. Controls are written only if their value
+differs, because AppKit lays them out again after every write.
 
 One dedicated Rust control worker constructs and owns the native backend and
 `Controller`, including pending rate negotiation and the current session. It
 checks control/session health every 100 ms and refreshes device inventory and
-driver diagnostics every second. The command queue is bounded to 32 entries;
+driver diagnostics every second. Between two turns it sleeps until a signal
+arrives. While no window is on the screen, it leaves out the levels, the
+counters and the driver diagnostics, and lists the devices only after the
+system's list of them changed. The command queue is bounded to 32 entries;
 Start/Stop intent, Quit, and system lifecycle notifications have separate atomic
 paths so a full settings queue cannot prevent stopping or wake recovery. UI
 bursts have a finite drain budget. Coalesced sleep/wake signals preserve the
@@ -97,14 +103,22 @@ notification arrives off the main thread; HAL teardown and opening remain on
 their owner thread. Screen wake requests an immediate health check and inventory
 refresh without interrupting a healthy route or undoing system-sleep suspension.
 
-Lifecycle notifications complement the native health check. Health observations
-compare the selected device IDs, rates, and stream formats and check both audio
-directions for callback failure or stalled progress. Capture and output progress
+Lifecycle notifications complement the native health check. Each turn reads the
+device list, both nominal rates, and the source's streams and their formats,
+about six property reads. If one of them differs from the last look that found the
+session intact, or cannot be read, the same turn compares all devices, rates and
+stream formats. So no HAL notification is needed to notice a change. A turn also
+checks both audio directions for callback failure or stalled progress. Capture and output progress
 are tracked independently. An unrelated callback continuing must not conceal a
 stalled direction. Rejected buffers or callbacks that keep arriving without
 usable audio must not count as a recovered stream. Silence, mute, and stopped
 input preview remain valid operating states; recovery must not use amplitude as
 an indication that a callback is healthy.
+
+The microphone permission is asked for after the system posts that a permission
+changed, when the selected channels fall silent, and when the last answer is two
+seconds old. A question costs a quarter of a millisecond, because another process
+answers it.
 
 ## Audio data flow and real-time rules
 
@@ -115,8 +129,29 @@ their average to both outputs. Overview metering scans all physical inputs only
 while requested, with an upper bound of 512 channels.
 
 Selected stereo frames cross a bounded single-producer/single-consumer FIFO.
-The virtual output IOProc uses the observed source-clock speed and queue/history
-fill level to adjust a windowed-sinc interpolator smoothly. The provisional
+Input and virtual microphone run on different clocks. The virtual device is our
+own, so its clock follows the source, and the output IOProc copies the samples
+unchanged:
+
+1. The capture IOProc estimates the speed of the source's clock.
+2. The output IOProc computes the speed that the virtual clock needs. It follows the
+   source and adds a small correction that holds the queue at its target. The level
+   counts the time since the last packet, so it does not depend on when a callback
+   looks.
+3. The control worker carries this speed to the driver: at once if it differs by
+   20 ppm, and otherwise at most once a second.
+4. The driver changes the speed at the next zero timestamp. Both speeds give that
+   boundary the same frame and time, so no timestamp that the HAL has seen changes.
+
+The driver takes the speed through its writable property `cbck`: a CFData of
+8 bytes with a u32 version, 1, and an i32 offset from the nominal rate in parts per
+billion, both in native byte order. It accepts up to 2000 ppm while its clock runs,
+and starts each time at the nominal rate. Reading the property returns the offset.
+
+If the driver lacks the property, or if the rates differ, the output IOProc adjusts a
+windowed-sinc interpolator instead. The same happens if the time stamps of the
+virtual device show for three seconds that its clock does not follow. The
+interpolator then continues from the same history, without a gap. The provisional
 input target is 16 ms, with a minimum of 256 frames; this does not establish
 the total physical-to-receiver latency. Each FIFO publication carries its offered
 capture packet length alongside its samples and generation. The output keeps the
@@ -125,6 +160,9 @@ is at least that packet plus interpolation lookahead and one frame. Startup also
 reserves the current complete output callback at the maximum permitted resampling
 step. These reserves prevent output from exhausting a large packet before the
 next packet arrives, even when output callbacks are smaller than capture callbacks.
+The first start with a steered clock skips what is queued above the target. After a
+shortage nothing is skipped, so that a delay of the same length does not cause a
+second shortage.
 Priming moves PCM into prepared interpolation history, so a reserve larger than
 the FIFO can accumulate across capture callbacks without deadlock.
 

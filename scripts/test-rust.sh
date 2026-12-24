@@ -16,7 +16,7 @@ cargo run --locked --quiet -p channelbridge-audio --example realtime_allocations
 cargo run --locked --quiet -p channelbridge-macos --example native_realtime_allocations
 cargo clippy --locked -p channelbridge-audio --all-targets --features model-check -- -D warnings
 cargo test --locked -p channelbridge-audio --features model-check model_tests
-cargo test --locked --release -p channelbridge-audio response_grid -- --ignored
+cargo test --locked --release -p channelbridge-audio _grid_ -- --ignored
 clang -arch arm64 -Wall -Wextra -Werror scripts/test_rust_abi.c -framework CoreAudio -o work/test/rust/abi
 work/test/rust/abi > work/test/rust/apple-layout.txt
 cargo run --locked --quiet --target aarch64-apple-darwin -p channelbridge-hal-abi --example layout > work/test/rust/rust-layout.txt

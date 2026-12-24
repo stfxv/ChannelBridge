@@ -10,7 +10,7 @@ pub const DIAGNOSTICS_SELECTOR: u32 = u32::from_be_bytes(*b"cbst");
 pub const DRIVER_IDENTITY_SELECTOR: u32 = u32::from_be_bytes(*b"cbid");
 pub const DRIVER_IDENTITY_MAX_BYTES: usize = 64;
 pub const DIAGNOSTICS_BYTES: usize = 48;
-/// The speed of the virtual device's clock, as `ClockOffset` bytes. Drivers before 0.7 lack it.
+/// The speed of the virtual device's clock, as `ClockOffset` bytes. The released driver 0.6.2 lacks it.
 pub const CLOCK_SELECTOR: u32 = u32::from_be_bytes(*b"cbck");
 /// Frames between two zero timestamps of the driver. AudioServerPlugIn.h asks for at least 10,923.
 pub const ZERO_TIMESTAMP_PERIOD: u32 = 16_384;

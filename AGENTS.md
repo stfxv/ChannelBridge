@@ -14,6 +14,10 @@ still happen. Drop a row when it no longer can.
 | Keep callback storage while its removal is unconfirmed, and open no new session then | 69f92e6, 909d5e4, 072ec7a | `lifecycle_releases_only_after_deregistration_and_retains_on_errors`, `clean_start_failure_retries_but_retained_context_never_starts_replacement` |
 | Send intent survives recovery, and a manual Stop wins over it | 7374d22, 9135d1b | `same_turn_manual_stop_wins_over_health_recovery_and_later_wake_can_resume`, `every_lifecycle_row_matches_the_lean_model` |
 | A change to the drift gains or the queue reserve must not cost a listener any frame | e960657, f261f65 | `slightly_slow_source_clock_never_interrupts_playback`, `packet_growth_keeps_its_reserve_for_thirty_seconds`, `history_fill_charges_late_retired_frames_to_its_work_allowance` |
+| The virtual clock follows the source, and samples pass unchanged. A speed change must not alter a timestamp that the HAL has seen | 0897694, 2655147 | `steered_clock_passes_every_sample_once`, `verification/Clock.lean`, `scripts/test_rust_driver.c` |
+| After a shortage, keep what a late burst brought. Skipping it makes every further delay audible | 5804e9f | `late_callbacks_silence_no_more_than_with_the_resampler` |
+| A control turn may read less only if any difference still leads to the full comparison in the same turn | 19a6ca9 | `verification/Control.lean`, `crates/macos/src/session_monitor.rs` |
+| Write to a control only what differs, with the functions of `crates/app/src/controls.rs`. AppKit lays out after each write | 19a6ca9 | `scripts/cpu-budget.sh` shows the cost, but nothing fails |
 | Show an error with `{}`, never with `{:?}` | 7374d22, 909d5e4, 1f05eba | `clippy::use_debug` for print and write macros, no `Debug` on `SelectionError`. `format!` with another error type is not caught |
 | A control sends the action that it shows | 8b23fa1, b588c50 | `crates/app/src/native/smoke.rs` |
 | A saved channel that the device lacks stays selected as "Ch 9（未接続）" and never becomes another channel | 545c499 | `crates/app/src/routing_controls.rs`, called by the smoke test |

@@ -331,4 +331,44 @@ theorem matching_quiescent_request_changes_rate_once (state : RateState) (reques
     settleRate settled request.action 0 true = settled := by
   simp [settleRate, pending]
 
+-- session_monitor.rs: a turn reads a few properties, and compares all devices only if these differ
+-- from the last ones that a full comparison accepted.
+inductive Comparison
+  | intact | changed | unreadable
+  deriving DecidableEq
+
+structure Look (Value : Type) where
+  confirmed : Option Value
+  compared : Bool
+  ends : Bool
+
+def look [DecidableEq Value] (confirmed read : Option Value) (full : Comparison) : Look Value :=
+  if read.isSome && read == confirmed then ⟨confirmed, false, false⟩
+  else ⟨if full = .intact then read else if read.isNone then none else confirmed, true,
+    full = .changed⟩
+
+/-- A changed or unreadable property leads to the full comparison in the same turn. -/
+theorem a_difference_is_compared_at_once [DecidableEq Value] (confirmed read : Option Value)
+    (full : Comparison) (different : read = none ∨ read ≠ confirmed) :
+    (look confirmed read full).compared = true ∧
+    (look confirmed read full).ends = decide (full = .changed) := by
+  unfold look
+  rcases different with rfl | different
+  · simp
+  · simp [different]
+
+/-- Only values that a full comparison found intact are taken for granted later. -/
+theorem only_intact_values_are_confirmed [DecidableEq Value] (confirmed read : Option Value)
+    (full : Comparison) (value : Value)
+    (kept : (look confirmed read full).confirmed = some value) :
+    confirmed = some value ∨ (read = some value ∧ full = .intact) := by
+  unfold look at kept
+  split at kept
+  · exact .inl kept
+  · split at kept
+    · exact .inr ⟨kept, by assumption⟩
+    · split at kept
+      · contradiction
+      · exact .inl kept
+
 end ChannelBridge.Control
