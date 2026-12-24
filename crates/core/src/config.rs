@@ -41,6 +41,18 @@ pub enum SelectionError {
     UnavailableChannel,
 }
 
+impl std::fmt::Display for SelectionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NoDevice => "入力機器を選択してください",
+            Self::InvalidChannel => "入力チャンネルは1以上を指定してください",
+            Self::UnavailableChannel => {
+                "選択したチャンネルがこの入力機器にありません。チャンネルを選び直してください"
+            }
+        })
+    }
+}
+
 impl Config {
     pub fn validate_selection(&self) -> Result<(), SelectionError> {
         if self.device_uid.is_empty() {

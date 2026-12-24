@@ -206,7 +206,7 @@ impl<B: Backend> Controller<B> {
     pub(crate) fn persist_configuration(&mut self, config: Config) -> Result<bool, String> {
         config
             .validate_selection()
-            .map_err(|error| format!("{error:?}"))?;
+            .map_err(|error| error.to_string())?;
         self.backend.save(&config)?;
         let changed_device = self.config.device_uid != config.device_uid;
         self.config = config;
