@@ -65,6 +65,10 @@ impl Snapshot {
 /// The time between two looks at an open session. Commands and events do not wait for it.
 const TURN: Duration = Duration::from_millis(100);
 const INVENTORY_INTERVAL: Duration = Duration::from_secs(1);
+/// While someone watches, one turn in this many reads the levels and counters. They show as
+/// numbers, and each new number costs the window a layout and a drawing. The held peak shows what
+/// falls between two reads.
+const LEVEL_TURNS: u64 = 2;
 
 const MANUAL_PENDING: u8 = 1;
 const MANUAL_START: u8 = 2;
@@ -427,16 +431,21 @@ impl Worker {
                 let mut driver_diagnostics = None;
                 let mut held_command = None;
                 let mut was_watched = false;
-                let mut published = None;
+                let mut published: Option<Snapshot> = None;
+                let mut turns = 0_u64;
+                let mut audio = None;
+                let mut diagnostics = None;
                 'running: loop {
                     // A signal that came since the last look ends this at once.
                     let due = next_tick.min(next_inventory);
                     thread::park_timeout(due.saturating_duration_since(Instant::now()));
+                    let mut levels_due = Instant::now() < due;
                     if exiting.load(Ordering::Acquire) {
                         break;
                     }
                     let is_watched = window_open.load(Ordering::Acquire);
                     if is_watched && !was_watched {
+                        levels_due = true;
                         next_inventory = Instant::now();
                     }
                     was_watched = is_watched;
@@ -568,10 +577,20 @@ impl Worker {
                     if Instant::now() >= next_tick {
                         controller.tick(start.elapsed().as_millis().min(u64::MAX as u128) as u64);
                         next_tick = Instant::now() + TURN;
+                        turns += 1;
+                        levels_due |= turns % LEVEL_TURNS == 0;
+                    }
+                    let state = controller.state();
+                    // Levels of a session that has just closed must not stay.
+                    levels_due |= published.as_ref().is_none_or(|last| last.state != state);
+                    if !is_watched {
+                        (audio, diagnostics) = (None, None);
+                    } else if levels_due {
+                        (audio, diagnostics) = (controller.audio_view(), controller.diagnostics());
                     }
                     save_mute(&mut controller, running_gate.muted(), &mut mute_error);
                     let current = Snapshot {
-                        state: controller.state(),
+                        state,
                         config: controller.config().clone(),
                         wanted_send: controller.wanted_send(),
                         error: controller.error().map(str::to_owned),
@@ -579,8 +598,8 @@ impl Worker {
                         configuration_attempt,
                         finished: false,
                         watched: is_watched,
-                        audio: is_watched.then(|| controller.audio_view()).flatten(),
-                        diagnostics: is_watched.then(|| controller.diagnostics()).flatten(),
+                        audio: audio.clone(),
+                        diagnostics: diagnostics.clone(),
                         retained_io_contexts: controller.retained_io_contexts(),
                         driver_diagnostics: driver_diagnostics.clone(),
                         control_history: controller.history(),
@@ -1744,6 +1763,13 @@ mod tests {
         }
         worker.set_watched(true);
         wait(&|snapshot| snapshot.watched && snapshot.diagnostics.is_some());
+        while changes.try_recv().is_ok() {}
+        thread::sleep(10 * TURN);
+        let reports = changes.try_iter().count();
+        assert!(
+            (1..=6).contains(&reports),
+            "{reports} reports of new levels"
+        );
 
         // A signal ends the sleep between two turns. A loaded machine can delay some of them.
         let fastest = (0..20)
