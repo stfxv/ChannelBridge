@@ -10,6 +10,12 @@ struct Timebase {
     denominator: u32,
 }
 
+#[repr(C)]
+struct CfRange {
+    location: isize,
+    length: isize,
+}
+
 unsafe extern "C" {
     fn mach_absolute_time() -> u64;
     fn mach_timebase_info(info: *mut Timebase) -> i32;
@@ -18,6 +24,9 @@ unsafe extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     fn CFDataCreate(allocator: CfRef, bytes: *const u8, length: isize) -> CfRef;
+    fn CFDataGetTypeID() -> usize;
+    fn CFDataGetLength(data: CfRef) -> isize;
+    fn CFDataGetBytes(data: CfRef, range: CfRange, bytes: *mut u8);
     fn CFUUIDGetUUIDBytes(uuid: CfRef) -> UuidBytes;
     fn CFStringCreateWithCString(allocator: CfRef, text: *const c_char, encoding: u32) -> CfRef;
     fn CFStringGetCString(value: CfRef, out: *mut c_char, capacity: isize, encoding: u32) -> u8;
@@ -96,4 +105,31 @@ pub fn data(bytes: &[u8]) -> Option<CfRef> {
     // SAFETY: CFData copies the live slice and transfers a +1 reference to caller.
     let result = unsafe { CFDataCreate(core::ptr::null(), bytes.as_ptr(), bytes.len() as isize) };
     (!result.is_null()).then_some(result)
+}
+
+/// Copies a CFData object of exactly `SIZE` bytes. Returns `None` for null or another object.
+///
+/// # Safety
+/// A non-null `value` must be a live CoreFoundation object throughout the call.
+/// The object is borrowed and its retain count is unchanged.
+#[must_use]
+pub unsafe fn data_bytes<const SIZE: usize>(value: CfRef) -> Option<[u8; SIZE]> {
+    if value.is_null() {
+        return None;
+    }
+    // SAFETY: the caller supplies a live CF object, and the length is read from CFData only.
+    let fits = unsafe {
+        CFGetTypeID(value) == CFDataGetTypeID() && CFDataGetLength(value) == SIZE as isize
+    };
+    if !fits {
+        return None;
+    }
+    let mut bytes = [0; SIZE];
+    let range = CfRange {
+        location: 0,
+        length: SIZE as isize,
+    };
+    // SAFETY: the checks above established a CFData object with this range, and bytes holds it.
+    unsafe { CFDataGetBytes(value, range, bytes.as_mut_ptr()) };
+    Some(bytes)
 }

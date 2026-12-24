@@ -5,15 +5,14 @@ use super::host_boundary::NOT_READY;
 use super::host_boundary::UNSPECIFIED;
 use super::system;
 use crate::DriverAudio;
-use channelbridge_audio::device_clock::{DeviceClock, ZeroTimestamp};
-use channelbridge_contract::SUPPORTED_RATES;
+use channelbridge_audio::device_clock::{DeviceClock, SharedClock, ZeroTimestamp};
+use channelbridge_contract::{ClockOffset, SUPPORTED_RATES, ZERO_TIMESTAMP_PERIOD};
 use channelbridge_hal_abi::interface::{HostInterface, HostRef};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicPtr;
 use std::sync::atomic::AtomicU32;
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::sync::mpsc::SyncSender;
@@ -32,9 +31,9 @@ pub(super) struct Runtime {
     pub audio: DriverAudio,
     rate: AtomicU32,
     started: AtomicU32,
-    anchor: AtomicU64,
     frequency: u64,
-    clock_sequence: AtomicU64,
+    /// Published only while `clients` is locked.
+    clock: SharedClock,
     host: AtomicPtr<HostInterface>,
     clients: Mutex<BTreeMap<u32, bool>>,
     worker: Mutex<Option<Worker>>,
@@ -54,13 +53,16 @@ pub(super) fn initialize(host: HostRef) -> i32 {
     let Some(frequency) = system::frequency() else {
         return UNSPECIFIED;
     };
+    let rate = 48_000;
+    let Some(clock) = new_clock(&audio, frequency, rate) else {
+        return UNSPECIFIED;
+    };
     let _ = RUNTIME.set(Runtime {
         audio,
-        rate: AtomicU32::new(48_000),
+        rate: AtomicU32::new(rate),
         started: AtomicU32::new(0),
-        anchor: AtomicU64::new(system::now()),
         frequency,
-        clock_sequence: AtomicU64::new(0),
+        clock: SharedClock::new(clock),
         host: AtomicPtr::new(host.cast_mut()),
         clients: Mutex::new(BTreeMap::new()),
         worker: Mutex::new(None),
@@ -176,20 +178,60 @@ pub(super) fn remove_client(id: u32) -> i32 {
     }
 }
 
+/// A clock that starts now at its nominal rate. The generation of the audio is its seed, so that
+/// the HAL and the readers give up the old time line together.
 #[must_use]
-fn reset_clock(r: &Runtime, new_rate: Option<u32>) -> i32 {
-    r.clock_sequence.fetch_add(1, Ordering::AcqRel);
-    if let Some(rate) = new_rate {
-        r.rate.store(rate, Ordering::Release);
+fn new_clock(audio: &DriverAudio, frequency: u64, rate: u32) -> Option<DeviceClock> {
+    let seed = audio.counters().generation;
+    DeviceClock::new(system::now(), frequency, rate, ZERO_TIMESTAMP_PERIOD, seed)
+}
+
+/// The caller holds the lock on `clients`, and no client runs.
+#[must_use]
+fn reset_clock(r: &Runtime, rate: u32) -> i32 {
+    if r.audio.next_generation().is_none() {
+        return UNSPECIFIED;
     }
-    r.anchor.store(system::now(), Ordering::Release);
-    let status = if r.audio.next_generation().is_some() {
-        0
-    } else {
-        UNSPECIFIED
+    let Some(clock) = new_clock(&r.audio, r.frequency, rate) else {
+        return UNSPECIFIED;
     };
-    r.clock_sequence.fetch_add(1, Ordering::Release);
-    status
+    r.rate.store(rate, Ordering::Release);
+    r.clock.publish(clock);
+    0
+}
+
+/// The offset of a stopped clock is zero, because the next start resets it.
+#[must_use]
+pub(super) fn clock_offset() -> ClockOffset {
+    let clock = runtime().filter(|_| running() != 0).map(|r| &r.clock);
+    ClockOffset {
+        ppb: clock
+            .and_then(SharedClock::load)
+            .map_or(0, |clock| clock.offset_ppb()),
+    }
+}
+
+/// Changes the speed of the running clock from the next zero timestamp on.
+#[must_use]
+pub(super) fn steer_clock(offset: ClockOffset) -> i32 {
+    let Some(r) = runtime() else {
+        return NOT_READY;
+    };
+    let Ok(_clients) = r.clients.lock() else {
+        return UNSPECIFIED;
+    };
+    if running() == 0 {
+        return NOT_READY;
+    }
+    let steered = r
+        .clock
+        .load()
+        .and_then(|clock| clock.steer(system::now(), offset.ppb));
+    let Some(clock) = steered else {
+        return ILLEGAL;
+    };
+    r.clock.publish(clock);
+    0
 }
 
 #[must_use]
@@ -207,7 +249,7 @@ pub(super) fn start(id: u32) -> i32 {
         return ILLEGAL;
     }
     if r.started.load(Ordering::Acquire) == 0 {
-        let status = reset_clock(r, None);
+        let status = reset_clock(r, self::rate());
         if status != 0 {
             return status;
         }
@@ -292,7 +334,7 @@ pub(super) fn perform_rate_change(action: u64) -> i32 {
     if r.started.load(Ordering::Acquire) != 0 {
         return ILLEGAL;
     }
-    reset_clock(r, Some(rate))
+    reset_clock(r, rate)
 }
 
 #[must_use]
@@ -313,21 +355,8 @@ pub(super) fn abort_rate_change(action: u64) -> i32 {
 
 #[must_use]
 pub(super) fn timestamp() -> Option<ZeroTimestamp> {
-    let r = runtime()?;
-    let before = r.clock_sequence.load(Ordering::Acquire);
-    if before & 1 != 0 {
-        return None;
-    }
-    let clock = DeviceClock::new(
-        r.anchor.load(Ordering::Acquire),
-        r.frequency,
-        r.rate.load(Ordering::Acquire),
-        super::ZERO_TIMESTAMP_PERIOD,
-        r.audio.counters().generation,
-    )?;
-    let timestamp = clock.timestamp(system::now())?;
-    if before != r.clock_sequence.load(Ordering::Acquire) {
-        return None;
-    }
-    Some(timestamp)
+    // The clock comes before the time. The other way around, a clock published in between could
+    // start after the time.
+    let clock = runtime()?.clock.load()?;
+    clock.timestamp(system::now())
 }
