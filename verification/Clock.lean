@@ -107,9 +107,24 @@ theorem rounding_does_not_add_up (s : Segment) (span periods : Nat) (speedPositi
   · rw [Nat.add_mul, Nat.one_mul]
     exact Nat.lt_div_mul_add speedPositive
 
+/-- `crates/audio/src/drift.rs`: what a clock that is too fast takes from the queue, while its speed
+falls by `slew` in each step until it is right. -/
+def overrun (slew : Nat) : Nat → Nat
+  | 0 => 0
+  | steps + 1 => (steps + 1) * slew + overrun slew steps
+
+/-- With `ahead = steps * slew`, this is `ahead * ahead / (2 * slew)` and half a step more. -/
+theorem overrun_is_half_the_square (slew steps : Nat) :
+    2 * slew * overrun slew steps = steps * slew * (steps * slew) + slew * (steps * slew) := by
+  induction steps with
+  | zero => simp [overrun]
+  | succ steps previous =>
+    rw [overrun, Nat.mul_add, previous]
+    grind
+
 /-!
 `crates/audio/src/output_processor.rs`: the start of `pass_through`. `level` counts the frames that
-are on their way, up to one packet for a start.
+are on their way, up to one packet for a start. `wanted` includes the overrun of the clock.
 -/
 
 /-- Frames skipped at the first start, so that the queue begins at its wanted level. -/
