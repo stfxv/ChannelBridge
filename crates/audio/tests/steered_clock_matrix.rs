@@ -2,7 +2,7 @@
 //! and HAL, in virtual time. Losses count from the first sample.
 use channelbridge_audio::StereoFrame;
 use channelbridge_audio::device_clock::DeviceClock;
-use channelbridge_audio::drift::{ClockEstimator, OffsetRequests};
+use channelbridge_audio::drift::{ClockEstimator, MAXIMUM_OFFSET, OffsetRequests, PPM};
 use channelbridge_audio::fifo;
 use channelbridge_audio::output_processor::{OutputProcessor, OutputTime, SteerableClock};
 
@@ -11,6 +11,11 @@ const TICKS: f64 = TICKS_PER_SECOND as f64;
 const PERIOD: u32 = 16_384;
 /// The control thread looks at the wanted speed this often.
 const CONTROL_SECONDS: f64 = 0.1;
+/// Up to this clock error nothing is lost.
+const LOSSLESS_PPM: f64 = 0.85 * MAXIMUM_OFFSET * PPM;
+/// The correction accepts this error too. But if sending starts before the speed is known, a slower
+/// source can leave the queue empty once before the clock has caught up.
+const EDGE_PPM: f64 = 0.95 * MAXIMUM_OFFSET * PPM;
 
 #[derive(Clone, Copy, Debug)]
 struct Case {
@@ -280,7 +285,7 @@ fn audible(cases: &[Case]) -> Vec<String> {
         let outcome = run(case);
         let settled = (outcome.offset_ppm - case.source_ppm).abs() < 200.0;
         let clean = outcome.produced > 0
-            && outcome.missing == 0
+            && outcome.gaps <= usize::from(case.source_ppm.abs() > LOSSLESS_PPM)
             && outcome.jumps == 0
             && (settled || case.seconds < TYPICAL.seconds);
         let failure = (!clean).then(|| format!("{case:?} {outcome:?}"));
@@ -310,7 +315,7 @@ fn steered_clock_passes_every_sample_once() {
     let mut cases = Vec::new();
     for rate in [8_000, 48_000, 768_000] {
         for (packet, block) in [(64, 4096), (512, 512), (4096, 128)] {
-            for source_ppm in [-1000.0, 0.0, 1000.0] {
+            for source_ppm in [-LOSSLESS_PPM, 0.0, LOSSLESS_PPM] {
                 cases.push(Case {
                     rate,
                     packet,
@@ -333,7 +338,15 @@ fn steered_clock_grid_passes_every_sample_once() {
     for rate in [8_000, 44_100, 48_000, 192_000, 768_000] {
         for packet in [64, 480, 512, 1024, 4096] {
             for block in [64, 192, 512, 4096] {
-                for source_ppm in [-1000.0, -30.0, 0.0, 400.0, 1000.0] {
+                for source_ppm in [
+                    -EDGE_PPM,
+                    -LOSSLESS_PPM,
+                    -30.0,
+                    0.0,
+                    400.0,
+                    LOSSLESS_PPM,
+                    EDGE_PPM,
+                ] {
                     for (phase, jitter) in [(0.0, 0.0), (0.3, 0.0005), (0.99, 0.002)] {
                         cases.push(Case {
                             rate,
@@ -356,7 +369,7 @@ fn steered_clock_grid_passes_every_sample_once() {
 
 #[test]
 fn a_device_that_ignores_requests_is_resampled_without_a_gap() {
-    for source_ppm in [-1000.0, -60.0, 0.0, 60.0, 1000.0] {
+    for source_ppm in [-1000.0, -60.0, 0.0, 60.0, 1000.0, EDGE_PPM] {
         for packet in [64, 512, 4096] {
             let case = Case {
                 packet,

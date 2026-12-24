@@ -2,6 +2,7 @@
 //! Assertions read the rendered samples, so they hold for any internal arrangement.
 #![cfg(target_os = "macos")]
 
+use channelbridge_audio::StereoFrame;
 use channelbridge_audio::capture_processor::CaptureProcessor;
 use channelbridge_audio::fifo;
 use channelbridge_audio::meters;
@@ -11,6 +12,7 @@ use channelbridge_audio::routing::Mode;
 use channelbridge_audio::routing::Selection;
 use channelbridge_contract::ZERO_TIMESTAMP_PERIOD;
 use channelbridge_core::worker::OutputGate;
+use channelbridge_driver::DriverAudio;
 use channelbridge_hal_abi as hal_abi;
 use channelbridge_hal_abi::AudioBuffer;
 use channelbridge_hal_abi::AudioBufferList;
@@ -26,7 +28,7 @@ type Frame = [f32; 2];
 
 const TICKS_PER_SECOND: u64 = 1_000_000_000;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Schedule {
     rate: u32,
     /// Buffered source frames that the output side aims for.
@@ -37,8 +39,8 @@ struct Schedule {
     offset_ppm: f64,
     /// Delay of the first packet behind an output callback, as a fraction of a packet.
     phase: f64,
-    /// The device's clock follows the source, so that samples pass unchanged. The tests with a
-    /// clock error need a model of the driver for this. They are in `steered_clock_matrix.rs`.
+    /// The device's clock follows the source, so that samples pass unchanged. It takes each speed
+    /// at once here. `steered_clock_matrix.rs` has the delays of the driver and of the HAL.
     steered: bool,
 }
 
@@ -54,6 +56,8 @@ struct Player {
     capture_stalled: bool,
     packets: u64,
     blocks: u64,
+    /// The time of the next output callback in seconds.
+    now: f64,
     heard: Vec<Frame>,
 }
 
@@ -113,6 +117,7 @@ impl Player {
             capture_stalled: false,
             packets: 0,
             blocks: 0,
+            now: 0.0,
             heard: Vec::new(),
         };
         player.route(/* sending */ true);
@@ -137,7 +142,7 @@ impl Player {
         let source_rate = rate * (1.0 + self.schedule.offset_ppm * 1e-6);
         let packet = self.schedule.packet as f64;
         let delay = self.schedule.phase * packet / rate;
-        let now = (self.blocks * self.schedule.block as u64) as f64 / rate;
+        let now = self.now;
         while !self.capture_stalled
             && self.delivered() as f64 + packet <= (now - delay) * source_rate
         {
@@ -145,6 +150,8 @@ impl Player {
         }
         let first = self.blocks * self.schedule.block as u64;
         self.blocks += 1;
+        let speed = 1.0 + f64::from(self.output.wanted_offset_ppb().unwrap_or(0)) * 1e-9;
+        self.now += self.schedule.block as f64 / (rate * speed);
         let now_tick = host_time(now);
         self.render_block(OutputTime {
             now_tick,
@@ -354,6 +361,71 @@ fn listener_hears_each_input_on_its_own_side() {
                 &player.heard[player.heard.len() - voice.block..],
                 source(0)
             ));
+        }
+    }
+}
+
+/// Every pattern of bits that a finite sample can have, in an order that never repeats within a run.
+fn any_bits(frame: u64) -> Frame {
+    let mixed = (frame + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    [mixed as u32, (mixed >> 32) as u32].map(|bits| {
+        let sample = f32::from_bits(bits);
+        if sample.is_finite() { sample } else { -0.0 }
+    })
+}
+
+/// Follows the samples from the input device to an application that records the virtual microphone.
+#[test]
+fn a_recording_has_the_bits_of_the_source() {
+    const RECORDED: usize = 480;
+    for rate in [44_100, 48_000, 192_000] {
+        for (packet, block) in [(512, 512), (480, 128), (4096, 512)] {
+            for offset_ppm in [-1000.0, 0.0, 1000.0] {
+                let schedule = Schedule {
+                    rate,
+                    target: rate as usize * 16 / 1000,
+                    packet,
+                    block,
+                    offset_ppm,
+                    phase: 0.5,
+                    steered: true,
+                };
+                let mut player = Player::new(schedule, any_bits);
+                let driver = DriverAudio::new(65_536).expect("the capacity of the real driver");
+                let mut recording = Vec::<StereoFrame>::new();
+                for first in (0..5 * rate as usize).step_by(block) {
+                    let mix: Vec<_> = player
+                        .next_block()
+                        .iter()
+                        .map(|&[left, right]| StereoFrame::new(left, right))
+                        .collect();
+                    assert_eq!(driver.write(first as f64, &mix).valid, block);
+                    while recording.len() + RECORDED <= first + block {
+                        let mut frames = [StereoFrame::SILENCE; RECORDED];
+                        let read = driver.read(recording.len() as f64, &mut frames);
+                        assert_eq!(read.missing, 0);
+                        recording.extend(frames);
+                    }
+                }
+                let bits = |[left, right]: Frame| [left.to_bits(), right.to_bits()];
+                let started = recording
+                    .iter()
+                    .position(|frame| *frame != StereoFrame::SILENCE)
+                    .expect("sending is on");
+                let heard = &recording[started + RAMP_FRAMES..];
+                let frame = |frame: &StereoFrame| bits([frame.left, frame.right]);
+                let source = (0..rate.into())
+                    .find(|&source| bits(any_bits(source)) == frame(&heard[0]))
+                    .unwrap_or_else(|| {
+                        panic!("the first sample is not the source's: {schedule:?}")
+                    });
+                let changed = (source..)
+                    .zip(heard)
+                    .position(|(source, heard)| bits(any_bits(source)) != frame(heard));
+                assert_eq!(changed, None, "{schedule:?}");
+            }
         }
     }
 }
