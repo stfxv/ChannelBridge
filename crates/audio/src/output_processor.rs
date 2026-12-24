@@ -159,6 +159,13 @@ impl OutputProcessor {
             |following| following.clock.offset() * PPM,
         )
     }
+    /// The furthest that a steered clock ran outside the offsets asked for.
+    #[must_use]
+    pub fn clock_deviation_ppm(&self) -> Option<f64> {
+        self.following
+            .as_ref()
+            .map(|following| following.check.deviation() * PPM)
+    }
     #[must_use]
     pub fn fifo_frames(&self) -> usize {
         self.input.available()

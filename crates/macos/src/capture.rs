@@ -31,6 +31,9 @@ pub struct CaptureCallback {
     discontinuities: AtomicU64,
     unavailable_channel: AtomicU64,
     silent: AtomicBool,
+    /// Bits of positive numbers, which have the order of the numbers.
+    lowest_speed: AtomicU64,
+    highest_speed: AtomicU64,
 }
 // SAFETY: CaptureProcessor is Send. The only access to its UnsafeCell requires
 // the exclusive atomic gate. All other shared fields are immutable or atomic.
@@ -51,6 +54,8 @@ pub struct CaptureStats {
     pub silent: bool,
     pub clock_generation: Option<u64>,
     pub source_speed: Option<f64>,
+    /// The lowest and the highest speed over one second, without smoothing.
+    pub source_speed_range: Option<[f64; 2]>,
     pub failed: bool,
 }
 impl CaptureCallback {
@@ -70,6 +75,8 @@ impl CaptureCallback {
             discontinuities: AtomicU64::new(0),
             unavailable_channel: AtomicU64::new(0),
             silent: AtomicBool::new(false),
+            lowest_speed: AtomicU64::new(u64::MAX),
+            highest_speed: AtomicU64::new(0),
         }
     }
     #[must_use]
@@ -79,6 +86,9 @@ impl CaptureCallback {
     #[must_use]
     pub fn stats(&self) -> CaptureStats {
         let clock = self.source_clock.snapshot();
+        // The highest speed is written last.
+        let highest = self.highest_speed.load(Ordering::Acquire);
+        let lowest = self.lowest_speed.load(Ordering::Relaxed);
         CaptureStats {
             callbacks: self.callbacks.load(Ordering::Acquire),
             accepted_frames: self.accepted_frames.load(Ordering::Acquire),
@@ -91,6 +101,7 @@ impl CaptureCallback {
             silent: self.silent.load(Ordering::Relaxed),
             clock_generation: clock.map(|(generation, _)| generation),
             source_speed: clock.and_then(|(_, speed)| speed),
+            source_speed_range: (highest != 0).then(|| [lowest, highest].map(f64::from_bits)),
             failed: self.gate.failed(),
         }
     }
@@ -158,6 +169,12 @@ impl CaptureCallback {
                 report.generation,
                 (!report.invalid_clock && !report.format_changed).then_some(report.speed),
             );
+            if let Some(speed) = report.measured_speed {
+                self.lowest_speed
+                    .fetch_min(speed.to_bits(), Ordering::Relaxed);
+                self.highest_speed
+                    .fetch_max(speed.to_bits(), Ordering::Release);
+            }
             self.written
                 .fetch_add(report.written as u64, Ordering::Relaxed);
             self.overflow

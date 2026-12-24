@@ -43,6 +43,8 @@ pub struct OutputCallback {
     fifo_max: AtomicU64,
     buffered_target: AtomicU64,
     correction_ppm: AtomicU64,
+    /// Bits of a number that is not negative, or `u64::MAX` before a clock is steered.
+    clock_deviation_ppm: AtomicU64,
     /// What `OutputProcessor::wanted_offset_ppb` last returned. `i64::MIN` stands for `None`.
     wanted_offset_ppb: AtomicI64,
     /// Both channel peaks from one completed valid callback, packed together.
@@ -69,6 +71,8 @@ pub struct OutputStats {
     pub fifo_max: Option<u64>,
     pub buffered_target: u64,
     pub correction_ppm: Option<f64>,
+    /// The furthest that the virtual device's clock ran outside the offsets asked for.
+    pub clock_deviation_ppm: Option<f64>,
     pub peak: Option<[f32; 2]>,
     pub failed: bool,
 }
@@ -103,6 +107,7 @@ impl OutputCallback {
             fifo_max: AtomicU64::new(0),
             buffered_target: AtomicU64::new(buffered_target),
             correction_ppm: AtomicU64::new(f64::NAN.to_bits()),
+            clock_deviation_ppm: AtomicU64::new(u64::MAX),
             wanted_offset_ppb: AtomicI64::new(i64::MIN),
             peak: AtomicU64::new(u64::MAX),
         })
@@ -126,6 +131,7 @@ impl OutputCallback {
         let minimum = self.fifo_min.load(Ordering::Acquire);
         let observed = minimum != u64::MAX;
         let correction = f64::from_bits(self.correction_ppm.load(Ordering::Acquire));
+        let deviation = self.clock_deviation_ppm.load(Ordering::Relaxed);
         let peak = self.peak.load(Ordering::Acquire);
         let peak = [
             f32::from_bits(peak as u32),
@@ -145,6 +151,7 @@ impl OutputCallback {
             fifo_max: observed.then(|| self.fifo_max.load(Ordering::Acquire)),
             buffered_target: self.buffered_target.load(Ordering::Acquire),
             correction_ppm: correction.is_finite().then_some(correction),
+            clock_deviation_ppm: (deviation != u64::MAX).then(|| f64::from_bits(deviation)),
             peak: peak.iter().all(|value| value.is_finite()).then_some(peak),
             failed: self.gate.failed(),
         }
@@ -239,6 +246,10 @@ impl OutputCallback {
                 .fetch_max(fifo.max(fifo_before), Ordering::Relaxed);
             self.fifo_min
                 .fetch_min(fifo.min(fifo_before), Ordering::Release);
+            if let Some(deviation) = state.processor.clock_deviation_ppm() {
+                self.clock_deviation_ppm
+                    .store(deviation.to_bits(), Ordering::Relaxed);
+            }
             self.correction_ppm.store(
                 state.processor.correction_ppm().to_bits(),
                 Ordering::Release,

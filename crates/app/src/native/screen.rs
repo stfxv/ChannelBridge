@@ -9,6 +9,7 @@ use crate::routing_controls::RoutingControls;
 use channelbridge_core::CaptureState;
 use channelbridge_core::Command;
 use channelbridge_core::Config;
+use channelbridge_core::view::AudioDiagnostics;
 use channelbridge_core::worker::Snapshot;
 use channelbridge_core::worker::Worker;
 use channelbridge_macos::permission::MicrophonePermission;
@@ -24,6 +25,18 @@ use objc2_app_kit::{
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, ns_string};
 use std::cell::Cell;
 use std::cell::RefCell;
+
+/// What may be wrong while the state looks right.
+#[must_use]
+fn warning_text(inventory_failed: bool, audio: Option<&AudioDiagnostics>) -> &'static str {
+    if audio.is_some_and(|audio| audio.source_beyond_correction) {
+        "入力機器の時計のずれが大きく、音が途切れます"
+    } else if inventory_failed {
+        "入力機器の一覧を確認できません"
+    } else {
+        ""
+    }
+}
 
 pub(super) struct Screen {
     pub(super) export: Export,
@@ -42,7 +55,7 @@ pub(super) struct Screen {
     pub(super) devices: Retained<NSPopUpButton>,
     format: Retained<NSTextField>,
     pub(super) status: Retained<NSTextField>,
-    pub(super) inventory_warning: Retained<NSTextField>,
+    pub(super) warning: Retained<NSTextField>,
     settings_error: Option<String>,
     pub(super) device_items: RefCell<Vec<(String, String)>>,
     displayed_uid: RefCell<String>,
@@ -98,7 +111,7 @@ impl Screen {
             NSPoint::new(20.0, 10.0),
             NSSize::new(340.0, 25.0),
         ));
-        let inventory_warning = NSTextField::labelWithString(ns_string!(""), main);
+        let warning = NSTextField::labelWithString(ns_string!(""), main);
         let view = window.contentView().expect("window content view");
         let meters = InputMeters::new(main, &view);
         let routing = RoutingControls::new(main, &view);
@@ -166,11 +179,11 @@ impl Screen {
         )));
         auto_send_button.setEnabled(false);
         view.addSubview(&auto_send_button);
-        inventory_warning.setFrame(NSRect::new(
+        warning.setFrame(NSRect::new(
             NSPoint::new(20.0, 463.0),
             NSSize::new(340.0, 24.0),
         ));
-        view.addSubview(&inventory_warning);
+        view.addSubview(&warning);
         let export = Export::new(main);
         view.addSubview(&export.button);
         view.addSubview(&export.label);
@@ -191,7 +204,7 @@ impl Screen {
             devices,
             format,
             status,
-            inventory_warning,
+            warning,
             settings_error,
             device_items: Default::default(),
             displayed_uid: Default::default(),
@@ -404,12 +417,11 @@ impl Screen {
             }
         };
         show_text(&self.status, status);
-        let warning = if snapshot.device_error.is_some() {
-            "入力機器の一覧を確認できません"
-        } else {
-            ""
-        };
-        show_text(&self.inventory_warning, warning);
+        let warning = warning_text(
+            snapshot.device_error.is_some(),
+            snapshot.diagnostics.as_ref(),
+        );
+        show_text(&self.warning, warning);
     }
     /// `delegate` hears when the window is covered or shown again.
     pub(super) fn show_overview(&self, delegate: &ProtocolObject<dyn NSWindowDelegate>) {
@@ -540,5 +552,22 @@ impl Screen {
             Err(error) => *self.action_error.borrow_mut() = Some(error),
         }
         self.update(snapshot);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_source_beyond_the_correction_shows_before_a_failed_inventory() {
+        let mut audio = AudioDiagnostics::default();
+        assert_eq!(warning_text(false, None), "");
+        assert_eq!(warning_text(false, Some(&audio)), "");
+        let inventory = warning_text(true, Some(&audio));
+        audio.source_beyond_correction = true;
+        let clock = warning_text(true, Some(&audio));
+        assert!(inventory.contains("一覧") && clock.contains("時計"));
+        assert_eq!(warning_text(false, Some(&audio)), clock);
     }
 }

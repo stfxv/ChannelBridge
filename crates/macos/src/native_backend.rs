@@ -1,5 +1,7 @@
 //! Native control backend for the selected deployment virtual microphone.
+use crate::capture::CaptureStats;
 use crate::devices;
+use crate::output::OutputStats;
 use crate::permission::PermissionWatch;
 use crate::rate_follow::RateFollow;
 use crate::rate_follow::Status;
@@ -8,7 +10,7 @@ use crate::session_monitor::LiveHal;
 use crate::session_monitor::SessionDevices;
 use crate::session_monitor::SessionMonitor;
 use crate::session_monitor::Turn;
-use channelbridge_audio::drift::PPM;
+use channelbridge_audio::drift::{FOLLOWED_SPEEDS, PPM};
 use channelbridge_audio::routing::{Mode, Selection};
 use channelbridge_core::Config;
 use channelbridge_core::controller::Backend;
@@ -64,6 +66,48 @@ pub fn spawn_worker(
     channelbridge_core::worker::Worker::spawn(config, move || {
         NativeBackend::try_new(settings, permission)
     })
+}
+
+/// What the window shows and the report has.
+#[must_use]
+pub fn audio_diagnostics(
+    capture: &CaptureStats,
+    output: &OutputStats,
+) -> channelbridge_core::view::AudioDiagnostics {
+    let ppm = |speed: f64| (speed - 1.0) * PPM;
+    channelbridge_core::view::AudioDiagnostics {
+        capture_callbacks: capture.callbacks,
+        capture_rejected: capture.rejected,
+        capture_written_frames: capture.written,
+        capture_overflow_frames: capture.overflow,
+        capture_invalid_clock: capture.invalid_clock,
+        capture_discontinuities: capture.discontinuities,
+        capture_unavailable_channel: capture.unavailable_channel,
+        capture_clock_generation: capture.clock_generation,
+        observed_source_speed_ppm: capture.source_speed.map(ppm),
+        source_speed_range_ppm: capture.source_speed_range.map(|range| range.map(ppm)),
+        source_beyond_correction: capture
+            .source_speed
+            .is_some_and(|speed| !FOLLOWED_SPEEDS.contains(&speed)),
+        capture_failed: capture.failed,
+        output_callbacks: output.callbacks,
+        output_rejected: output.rejected,
+        output_missing_frames: output.missing,
+        output_priming_callbacks: output.priming_callbacks,
+        output_dropped_lookahead_frames: output.dropped_lookahead,
+        output_rendered_frames: output.rendered_frames,
+        output_copied_frames: output.copied_frames,
+        fifo_current_frames: output.fifo_current,
+        fifo_min_frames: output.fifo_min,
+        fifo_max_frames: output.fifo_max,
+        buffered_input_target_frames: output.buffered_target,
+        correction_ppm: output.correction_ppm,
+        virtual_clock_deviation_ppm: output.clock_deviation_ppm,
+        output_peak_dbfs: output
+            .peak
+            .map(|peak| peak.map(channelbridge_core::view::dbfs)),
+        output_failed: output.failed,
+    }
 }
 
 fn project_inventory(
@@ -297,34 +341,7 @@ impl Backend for NativeBackend {
         session: &TestSession,
     ) -> Option<channelbridge_core::view::AudioDiagnostics> {
         let (capture, output) = session.stats();
-        Some(channelbridge_core::view::AudioDiagnostics {
-            capture_callbacks: capture.callbacks,
-            capture_rejected: capture.rejected,
-            capture_written_frames: capture.written,
-            capture_overflow_frames: capture.overflow,
-            capture_invalid_clock: capture.invalid_clock,
-            capture_discontinuities: capture.discontinuities,
-            capture_unavailable_channel: capture.unavailable_channel,
-            capture_clock_generation: capture.clock_generation,
-            observed_source_speed_ppm: capture.source_speed.map(|speed| (speed - 1.0) * PPM),
-            capture_failed: capture.failed,
-            output_callbacks: output.callbacks,
-            output_rejected: output.rejected,
-            output_missing_frames: output.missing,
-            output_priming_callbacks: output.priming_callbacks,
-            output_dropped_lookahead_frames: output.dropped_lookahead,
-            output_rendered_frames: output.rendered_frames,
-            output_copied_frames: output.copied_frames,
-            fifo_current_frames: output.fifo_current,
-            fifo_min_frames: output.fifo_min,
-            fifo_max_frames: output.fifo_max,
-            buffered_input_target_frames: output.buffered_target,
-            correction_ppm: output.correction_ppm,
-            output_peak_dbfs: output
-                .peak
-                .map(|peak| peak.map(channelbridge_core::view::dbfs)),
-            output_failed: output.failed,
-        })
+        Some(audio_diagnostics(&capture, &output))
     }
     fn devices_changed(&mut self) -> bool {
         self.monitor.inventory_outdated()

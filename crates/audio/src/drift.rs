@@ -23,7 +23,8 @@ const LONGEST_WINDOW: f64 = 3.0;
 /// The largest change of the correction per second. It keeps the pitch from jumping when a
 /// callback is late. Chosen.
 const MAXIMUM_SLEW: f64 = 0.0002;
-/// Time constant in seconds of the source's measured speed. Chosen.
+/// Time constant in seconds of the source's measured speed. Chosen. How much noise it has to
+/// remove depends on the input device, and `source_speed_range_ppm` in the diagnostics shows it.
 const SPEED_SMOOTHING: f64 = 2.0;
 /// Time constant in seconds of the measured queue level. Chosen.
 const LEVEL_SMOOTHING: f64 = 0.5;
@@ -36,7 +37,10 @@ const INTEGRATOR_LIMIT: f64 = 0.0015;
 #[must_use]
 pub enum Observation {
     Accumulating,
-    Updated { speed: f64 },
+    /// `measured` is the speed since the last update. `ClockEstimator::speed` smooths it.
+    Updated {
+        measured: f64,
+    },
     Discontinuity,
 }
 
@@ -109,7 +113,9 @@ impl ClockEstimator {
         self.speed += (observed_speed - self.speed) * alpha;
         self.anchor = Some((frame, tick));
         self.last = Some((frame, tick));
-        Observation::Updated { speed: self.speed }
+        Observation::Updated {
+            measured: observed_speed,
+        }
     }
 }
 
@@ -327,6 +333,8 @@ pub(crate) struct ClockCheck {
     history: usize,
     tolerance: f64,
     strikes: u32,
+    /// The furthest that the clock ran outside the offsets asked for.
+    deviation: f64,
 }
 
 impl ClockCheck {
@@ -336,7 +344,8 @@ impl ClockCheck {
     const STRIKES: u32 = 3;
     /// Seconds for the control thread to carry a request to the driver. Chosen.
     const CONTROL_DELAY: f64 = 0.5;
-    /// The error of the HAL's times. Chosen.
+    /// The error of the HAL's times. Chosen, and `virtual_clock_deviation_ppm` in the diagnostics
+    /// shows how much of it a Mac needs.
     const TIMING_ERROR: f64 = 0.0001;
     const NOTHING_ASKED: (f64, f64) = (f64::MAX, f64::MIN);
 
@@ -364,7 +373,13 @@ impl ClockCheck {
             // timestamp it makes up for that, and the error of a period shows in one second.
             tolerance: Self::TIMING_ERROR + MAXIMUM_SLEW * period * period,
             strikes: 0,
+            deviation: 0.0,
         }
+    }
+
+    #[must_use]
+    pub(crate) fn deviation(&self) -> f64 {
+        self.deviation
     }
 
     /// `frame` and `tick` describe the same device sample. Returns whether the clock is still
@@ -398,7 +413,9 @@ impl ClockCheck {
         let known = &self.asked[..self.history];
         let low = known.iter().map(|range| range.0).fold(f64::MAX, f64::min);
         let high = known.iter().map(|range| range.1).fold(f64::MIN, f64::max);
-        if (low - self.tolerance..=high + self.tolerance).contains(&observed) {
+        let deviation = (low - observed).max(observed - high).max(0.0);
+        self.deviation = self.deviation.max(deviation);
+        if deviation <= self.tolerance {
             self.strikes = 0;
         } else {
             self.strikes += 1;

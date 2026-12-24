@@ -31,6 +31,8 @@ pub struct CaptureReport {
     pub discontinuity: bool,
     pub generation: u64,
     pub speed: f64,
+    /// The speed over the last second without smoothing, once a second.
+    pub measured_speed: Option<f64>,
 }
 pub struct CaptureProcessor {
     routing: Arc<AtomicRouting>,
@@ -128,8 +130,10 @@ impl CaptureProcessor {
             {
                 self.pending_generation = true;
             }
-            if self.clock.observe(stamp.frame, stamp.host_tick) == Observation::Discontinuity {
-                self.pending_generation = true;
+            match self.clock.observe(stamp.frame, stamp.host_tick) {
+                Observation::Accumulating => {}
+                Observation::Updated { measured } => report.measured_speed = Some(measured),
+                Observation::Discontinuity => self.pending_generation = true,
             }
             self.expected_frame = stamp.frame.checked_add(frames as u64);
             self.had_clock = true;

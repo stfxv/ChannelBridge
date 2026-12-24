@@ -20,6 +20,7 @@ use channelbridge_hal_abi::AudioTimestamp;
 use channelbridge_hal_abi::StreamFormat;
 use channelbridge_macos::buffers::CaptureLayout;
 use channelbridge_macos::capture::CaptureCallback;
+use channelbridge_macos::native_backend::audio_diagnostics;
 use channelbridge_macos::output::OutputCallback;
 use std::f64::consts::TAU;
 use std::sync::Arc;
@@ -575,6 +576,38 @@ fn listener_hears_a_fast_source_followed_without_a_wide_swing_or_flutter() {
         .sum::<f64>()
         / (followed[followed.len() - 1].seconds - followed[0].seconds);
     assert!(motion < 100.0, "pitch kept moving at {motion} ppm/s");
+}
+
+#[test]
+fn the_window_warns_only_of_a_source_that_the_correction_cannot_follow() {
+    for (offset_ppm, warns) in [
+        (-2300.0, true),
+        (-1900.0, false),
+        (1900.0, false),
+        (2300.0, true),
+    ] {
+        let schedule = Schedule {
+            offset_ppm,
+            packet: 80,
+            block: 80,
+            steered: true,
+            ..LONG_RUN
+        };
+        let mut player = Player::new(schedule, constant);
+        player.play(20 * schedule.rate as usize / schedule.block);
+        let (capture, output) = (player.capture.stats(), player.output.stats());
+        let shown = audio_diagnostics(&capture, &output);
+        assert_eq!(shown.source_beyond_correction, warns, "{offset_ppm} ppm");
+        let [lowest, highest] = shown.source_speed_range_ppm.expect("many seconds passed");
+        assert!((lowest - offset_ppm).abs() < 1.0 && (highest - offset_ppm).abs() < 1.0);
+        let deviation = shown
+            .virtual_clock_deviation_ppm
+            .expect("the clock is steered");
+        assert!(
+            deviation < 1.0,
+            "the clock runs as asked, but {deviation} ppm off"
+        );
+    }
 }
 
 #[test]

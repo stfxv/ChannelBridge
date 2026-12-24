@@ -427,7 +427,7 @@ pub fn run() {
             let state = delegate.ivars().runtime.borrow();
             let runtime = state.as_ref().expect("runtime");
             let snapshot = runtime.worker.snapshot();
-            let warning = &runtime.screen.inventory_warning;
+            let warning = &runtime.screen.warning;
             let content = runtime.screen.window.contentView().expect("content view");
             assert!(warning.isDescendantOf(&content));
             let warning_frame = warning.frame();
