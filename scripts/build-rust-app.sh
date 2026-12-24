@@ -50,6 +50,10 @@ if [[ "$(lipo -archs "$bundle/Contents/MacOS/$name")" != arm64 ]]; then
     echo "Expected an arm64-only executable in $bundle" >&2
     exit 1
 fi
+if nm -ap "$bundle/Contents/MacOS/$name" | grep ' OSO ' >&2; then
+    echo "rustc could not strip these build paths. Check the library path in scripts/rust-env.sh" >&2
+    exit 1
+fi
 "$bundle/Contents/MacOS/$name" --check-bundle
 if [[ "$smoke" == true ]]; then
     "$bundle/Contents/MacOS/$name" --smoke --require-bundle
