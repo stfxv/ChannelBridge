@@ -153,7 +153,8 @@ and starts each time at the nominal rate. Reading the property returns the offse
 If the driver lacks the property, or if the rates differ, the output IOProc adjusts a
 windowed-sinc interpolator instead. The same happens if the time stamps of the
 virtual device show for three seconds that its clock does not follow. The
-interpolator then continues from the same history, without a gap. The exported
+interpolator then continues from the same history. This leaves no gap if the clocks
+differ by up to 500 ppm. With 1000 ppm, the queue can run out once before. The exported
 diagnostics show which way plays: with a steered clock, `output_copied_frames` grows
 as fast as `output_rendered_frames`. The provisional
 input target is 16 ms, with a minimum of 256 frames; this does not establish
@@ -164,7 +165,9 @@ is at least that packet plus interpolation lookahead and one frame. Startup also
 reserves the current complete output callback at the maximum permitted resampling
 step. These reserves prevent output from exhausting a large packet before the
 next packet arrives, even when output callbacks are smaller than capture callbacks.
-The first start with a steered clock skips what is queued above the target. After a
+The first start with a steered clock skips what is queued above the target. If the
+clock is still fast from draining an earlier burst, it leaves as much more queued as
+the clock will take until it has slowed down. After a
 shortage nothing is skipped, so that a delay of the same length does not cause a
 second shortage.
 Priming moves PCM into prepared interpolation history, so a reserve larger than
