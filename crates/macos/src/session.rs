@@ -173,8 +173,7 @@ impl TestSession {
         output_gate: channelbridge_core::worker::OutputGate,
     ) -> Result<Self, Box<dyn Error>> {
         let devices = devices::list()?;
-        let (source, target) = devices::route_devices(&devices, source_uid)?
-            .ok_or("selected device is unavailable")?;
+        let (source, target) = devices::route_devices(&devices, source_uid)?;
         let (source, target) = (source.id, target.id);
         let mut prepared = PreparedSession::prepare(source, target, selection, ticks_per_second)?;
         prepared.output = prepared.output.with_output_gate(output_gate);

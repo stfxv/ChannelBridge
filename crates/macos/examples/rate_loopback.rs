@@ -18,13 +18,7 @@ fn change(rate: u32) -> Result<(), Box<dyn Error>> {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let inventory = devices::list()?;
-    let initial = inventory
-        .iter()
-        .filter_map(|entry| entry.as_ref().ok())
-        .find(|device| device.uid == TEST_DEVICE_UID)
-        .ok_or("Rust test driver is not loaded")?
-        .rate;
+    let initial = devices::find(&devices::list()?, TEST_DEVICE_UID)?.rate;
     if !initial.is_finite()
         || initial.fract() != 0.0
         || !channelbridge_contract::SUPPORTED_RATES.contains(&(initial as u32))
