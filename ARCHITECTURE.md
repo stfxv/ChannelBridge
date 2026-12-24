@@ -38,8 +38,10 @@ One dedicated Rust control worker constructs and owns the native backend and
 checks control/session health every 100 ms and refreshes device inventory and
 driver diagnostics every second. Between two turns it sleeps until a signal
 arrives. It reads the levels and counters five times a second. While no window
-is on the screen, it leaves out these and the driver diagnostics, and lists the
-devices only after the system's list of them changed. The command queue is bounded to 32 entries;
+is on the screen, it leaves out these and the driver diagnostics. It then lists
+the devices only while no session is open, once after one has opened, and after the
+system's list of them changed. A change of the selected input ends the session, so
+none of these changes stays unnoticed. The command queue is bounded to 32 entries;
 Start/Stop intent, Quit, and system lifecycle notifications have separate atomic
 paths so a full settings queue cannot prevent stopping or wake recovery. UI
 bursts have a finite drain budget. Coalesced sleep/wake signals preserve the
@@ -100,8 +102,8 @@ while preserving `wanted_send`, selected channels, and mute. Wake clears stale
 negotiation/retry state and re-enumerates, re-negotiates, and opens a fresh session.
 The workspace observer only publishes atomic signals, including when a
 notification arrives off the main thread; HAL teardown and opening remain on
-their owner thread. Screen wake requests an immediate health check and inventory
-refresh without interrupting a healthy route or undoing system-sleep suspension.
+their owner thread. Screen wake requests an immediate health check and look at the
+devices without interrupting a healthy route or undoing system-sleep suspension.
 
 Lifecycle notifications complement the native health check. Each turn reads the
 device list, both nominal rates, and the source's streams and their formats,
@@ -117,7 +119,7 @@ an indication that a callback is healthy.
 
 The microphone permission is asked for after the system posts that a permission
 changed, in each turn of the first second after the selected channels fall silent,
-and when the last answer is one second old. A question costs a quarter of a
+and when the last answer is three quarters of a second old. A question costs a quarter of a
 millisecond, because another process answers it.
 
 ## Audio data flow and real-time rules

@@ -4,8 +4,6 @@ use crate::permission::PermissionWatch;
 use crate::rate_follow::RateFollow;
 use crate::rate_follow::Status;
 use crate::session::TestSession;
-use crate::session_monitor::DEVICE_LIST;
-use crate::session_monitor::Fingerprint;
 use crate::session_monitor::LiveHal;
 use crate::session_monitor::SessionDevices;
 use crate::session_monitor::SessionMonitor;
@@ -31,8 +29,6 @@ pub struct NativeBackend {
     output_gate: channelbridge_core::worker::OutputGate,
     ticks_per_second: u64,
     monitor: SessionMonitor<LiveHal>,
-    /// The device list that the last complete inventory was read from.
-    listed: Fingerprint,
     /// The virtual device in the last inventory, or why there was none.
     target: Result<hal_abi::ObjectId, String>,
 }
@@ -54,7 +50,6 @@ impl NativeBackend {
             output_gate: Default::default(),
             ticks_per_second: frequency as u64,
             monitor: SessionMonitor::new(LiveHal, permission, frequency as u64),
-            listed: Fingerprint::default(),
             target: Err("no inventory yet".into()),
         })
     }
@@ -333,12 +328,11 @@ impl Backend for NativeBackend {
         })
     }
     fn devices_changed(&mut self) -> bool {
-        !self.listed.unchanged(&LiveHal, &DEVICE_LIST)
+        self.monitor.inventory_outdated()
     }
     fn devices(&mut self) -> Result<channelbridge_core::view::DeviceInventory, String> {
         use channelbridge_core::view::InventoryCompleteness;
-        // Before the inventory, so that a device which arrives meanwhile leads to another one.
-        let _ = self.listed.unchanged(&LiveHal, &DEVICE_LIST);
+        self.monitor.inventory_begins();
         let list = devices::list();
         self.target = match &list {
             Ok(list) => devices::find(list, channelbridge_contract::DEPLOYMENT.device_uid)
@@ -349,7 +343,7 @@ impl Backend for NativeBackend {
         let inventory =
             project_inventory(list, |id| devices::streams(id, hal_abi::fourcc(b"inpt")))?;
         if inventory.completeness == InventoryCompleteness::Complete {
-            self.listed.confirm();
+            self.monitor.inventory_complete();
         }
         Ok(inventory)
     }

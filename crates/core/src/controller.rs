@@ -13,7 +13,8 @@ pub trait Backend {
     fn driver_diagnostics(&mut self) -> Option<crate::view::DriverReading> {
         None
     }
-    /// Whether `devices` may return something new. Much cheaper than `devices` itself.
+    /// Whether `devices` may return something new that matters while no window shows. Much cheaper
+    /// than `devices` itself.
     fn devices_changed(&mut self) -> bool {
         true
     }

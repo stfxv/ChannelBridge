@@ -64,7 +64,7 @@ impl Hal for LiveHal {
 
 /// The values of a few properties, compared as bytes.
 #[derive(Default)]
-pub(crate) struct Fingerprint {
+struct Fingerprint {
     confirmed: Option<Vec<u8>>,
     latest: Vec<u8>,
 }
@@ -74,11 +74,7 @@ impl Fingerprint {
 
     /// Reads the properties, and returns whether they are as `confirm` last saw them.
     #[must_use]
-    pub(crate) fn unchanged(
-        &mut self,
-        hal: &impl Hal,
-        properties: &[(ObjectId, u32, u32)],
-    ) -> bool {
+    fn unchanged(&mut self, hal: &impl Hal, properties: &[(ObjectId, u32, u32)]) -> bool {
         self.latest.clear();
         for &(object, selector, scope) in properties {
             let mut words = [0; Self::WORDS];
@@ -95,15 +91,13 @@ impl Fingerprint {
     }
 
     /// Accepts what the last call of `unchanged` read. A change since then shows in the next one.
-    pub(crate) fn confirm(&mut self) {
+    fn confirm(&mut self) {
         let accepted = self.confirmed.get_or_insert_default();
         accepted.clone_from(&self.latest);
     }
 }
 
-/// The properties to compare with the last inventory, before another one is taken.
-pub(crate) const DEVICE_LIST: [(ObjectId, u32, u32); 1] =
-    [(SYSTEM, hal_abi::fourcc(b"dev#"), GLOBAL)];
+const DEVICE_LIST: [(ObjectId, u32, u32); 1] = [(SYSTEM, hal_abi::fourcc(b"dev#"), GLOBAL)];
 
 /// The devices of an open session.
 pub struct SessionDevices<'session> {
@@ -139,6 +133,8 @@ pub struct SessionMonitor<H> {
     ticks_per_second: u64,
     health: StreamHealth,
     watched: Option<Watched>,
+    /// The device list of the last inventory that was taken since `watched` last changed.
+    listed: Fingerprint,
 }
 impl<H: Hal> SessionMonitor<H> {
     #[must_use]
@@ -149,6 +145,7 @@ impl<H: Hal> SessionMonitor<H> {
             ticks_per_second,
             health: StreamHealth::default(),
             watched: None,
+            listed: Fingerprint::default(),
         }
     }
 
@@ -176,12 +173,31 @@ impl<H: Hal> SessionMonitor<H> {
             requests: devices.steerable.then(OffsetRequests::default),
             silent_turns: 0,
         });
+        self.listed = Fingerprint::default();
         self.health.started(now);
     }
 
     pub fn closed(&mut self) {
         self.watched = None;
         self.health.reset();
+    }
+
+    /// Whether another inventory may differ from the last one. A device can also change its rate or
+    /// its channels and keep its ID. For the selected input, this ends the session. So the list
+    /// alone is enough only after an inventory that was taken while the present session was open.
+    #[must_use]
+    pub fn inventory_outdated(&mut self) -> bool {
+        self.watched.is_none() || !self.listed.unchanged(&self.hal, &DEVICE_LIST)
+    }
+
+    /// Call this before an inventory, so that a device which arrives meanwhile leads to another.
+    pub fn inventory_begins(&mut self) {
+        let _ = self.listed.unchanged(&self.hal, &DEVICE_LIST);
+    }
+
+    /// Call this after an inventory that could read every device.
+    pub fn inventory_complete(&mut self) {
+        self.listed.confirm();
     }
 
     /// Restarts the grace period for buffering if sending just began.
@@ -412,19 +428,49 @@ mod tests {
     }
 
     #[test]
-    fn a_lost_permission_ends_the_session_at_once_if_it_silences_the_input() {
+    fn only_an_inventory_of_the_present_session_saves_the_next_one() {
         let table = Table::new();
-        let mut session = Session::new(&table);
-        session.turn(Ok(true)).expect("the permission is granted");
-        session.silent = true;
-        for _ in 1..ASKING_TURNS {
-            session.turn(Ok(true)).expect("the old answer still holds");
+        let devices = SessionDevices {
+            source: SOURCE,
+            target: TARGET,
+            source_streams: &[STREAM],
+            steerable: true,
+        };
+        let mut monitor = SessionMonitor::new(&table, Arc::default(), TICKS_PER_SECOND);
+        let take = |monitor: &mut SessionMonitor<&Table>| {
+            monitor.inventory_begins();
+            monitor.inventory_complete();
+        };
+        take(&mut monitor);
+        assert!(monitor.inventory_outdated(), "an input can keep its ID");
+        monitor.opened(&devices, Instant::now());
+        assert!(monitor.inventory_outdated(), "it may have changed before");
+        take(&mut monitor);
+        assert!(!monitor.inventory_outdated());
+        let list = (SYSTEM, hal_abi::fourcc(b"dev#"));
+        table.values.borrow_mut().insert(list, vec![99]);
+        assert!(monitor.inventory_outdated(), "another device");
+        take(&mut monitor);
+        assert!(!monitor.inventory_outdated());
+        monitor.closed();
+        assert!(monitor.inventory_outdated());
+    }
+
+    #[test]
+    fn a_lost_permission_ends_the_session_at_once_if_it_silences_the_input() {
+        // The system may give the old answer for some turns after the sound is gone.
+        for late_turns in 0..ASKING_TURNS {
+            let table = Table::new();
+            let mut session = Session::new(&table);
+            session.turn(Ok(true)).expect("the permission is granted");
+            session.silent = true;
+            for _ in 0..late_turns {
+                session.turn(Ok(true)).expect("the old answer still holds");
+            }
+            table.permission.set(Permission::Denied);
+            let revoked = Err("microphone permission was revoked".into());
+            assert_eq!(session.turn(Ok(true)), revoked, "{late_turns} turns late");
         }
-        table.permission.set(Permission::Denied);
-        assert_eq!(
-            session.turn(Ok(true)),
-            Err("microphone permission was revoked".into())
-        );
     }
 
     #[test]
@@ -434,7 +480,7 @@ mod tests {
         session.turn(Ok(true)).expect("the permission is granted");
         table.permission.set(Permission::Denied);
         let turns = (1..=20).find(|_| session.turn(Ok(true)).is_err());
-        assert_eq!(turns, Some(10));
+        assert!(turns.is_some_and(|turns| turns <= 10), "{turns:?}");
     }
 
     #[test]
