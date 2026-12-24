@@ -3,7 +3,8 @@
 //! observations, rather than sharing mutable estimator state.
 //!
 //! Each constant says where its value comes from. "Chosen" means that nobody derived or measured
-//! it. The simulations in `tests` lose no frame with these values.
+//! it. With these values, the simulations in `tests/steered_clock_matrix.rs` lose no frame up to
+//! the clock error `LOSSLESS_PPM`.
 use crate::MAX_BLOCK;
 use crate::device_clock::MAXIMUM_OFFSET_PPB;
 use std::ops::RangeInclusive;
@@ -25,6 +26,7 @@ const LONGEST_WINDOW: f64 = 3.0;
 const MAXIMUM_SLEW: f64 = 0.0002;
 /// Time constant in seconds of the source's measured speed. Chosen. How much noise it has to
 /// remove depends on the input device, and `source_speed_range_ppm` in the diagnostics shows it.
+/// A first estimate that settled in half the time saved no frame in the simulation.
 const SPEED_SMOOTHING: f64 = 2.0;
 /// Time constant in seconds of the measured queue level. Chosen.
 const LEVEL_SMOOTHING: f64 = 0.5;

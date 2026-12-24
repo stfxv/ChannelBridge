@@ -35,8 +35,8 @@ differs, because AppKit lays them out again after every write.
 
 One dedicated Rust control worker constructs and owns the native backend and
 `Controller`, including pending rate negotiation and the current session. It
-checks control/session health every 100 ms and refreshes device inventory and
-driver diagnostics every second. Between two turns it sleeps until a signal
+checks control/session health in each turn, one per `TURN`, and refreshes device
+inventory and driver diagnostics every second. Between two turns it sleeps until a signal
 arrives. It reads the levels and counters five times a second. While no window
 is on the screen, it leaves out these and the driver diagnostics. It then lists
 the devices only while no session is open, once after one has opened, and after the
@@ -71,7 +71,7 @@ sample rate by requesting a change on the virtual device only, then waits for
 the nominal rate and every virtual/physical stream format to agree. Negotiation
 is polled with a three-second deadline. A prepared session allocates its DSP,
 FIFO, meters, and callback storage before registration. When the input reports
-its buffer size, session preparation rejects sizes above 4096 frames and reports
+its buffer size, session preparation rejects sizes above `MAX_BLOCK` and reports
 the supported limit. Each IOProc disables
 its unused direction, then output and capture start with sending disabled.
 
@@ -140,28 +140,38 @@ unchanged:
    source and adds a small correction that holds the queue at its target. The level
    counts the time since the last packet, so it does not depend on when a callback
    looks.
-3. The control worker carries this speed to the driver: at once if it differs by
-   20 ppm, and otherwise at most once a second.
+3. The control worker carries this speed to the driver in its next turn if it changed
+   by `URGENT_PPB`. It sends a smaller change at most once a second, and one below
+   `SMALLEST_PPB` never.
 4. The driver changes the speed at the next zero timestamp. Both speeds give that
    boundary the same frame and time, so no timestamp that the HAL has seen changes.
 
 The driver takes the speed through its writable property `cbck`: a CFData of
 8 bytes with a u32 version, 1, and an i32 offset from the nominal rate in parts per
-billion, both in native byte order. It accepts up to 2000 ppm while its clock runs,
+billion, both in native byte order. It accepts up to `MAXIMUM_OFFSET_PPB` while its clock runs,
 and starts each time at the nominal rate. Reading the property returns the offset.
 
-If the driver lacks the property, or if the rates differ, the output IOProc adjusts a
-windowed-sinc interpolator instead. The same happens if the time stamps of the
-virtual device show for three seconds that its clock does not follow. The
-interpolator then continues from the same history. This leaves no gap if the clocks
-differ by up to 500 ppm. With 1000 ppm, the queue can run out once before. The exported
-diagnostics show which way plays: with a steered clock, `output_copied_frames` grows
-as fast as `output_rendered_frames`. The provisional
-input target is 16 ms, with a minimum of 256 frames; this does not establish
-the total physical-to-receiver latency. Each FIFO publication carries its offered
+If the driver lacks the property, the output IOProc adjusts a windowed-sinc
+interpolator instead. The app never opens a session with two different rates. The
+interpolator also takes over if the time stamps of the virtual device show for
+`STRIKES` seconds in a row that its clock does not follow. It then continues from the
+same history. If the source is much slower than its nominal rate, the queue can run
+out once before. The exported diagnostics show which way plays: with a steered clock,
+`output_copied_frames` grows as fast as `output_rendered_frames`.
+
+If the source's clock is off by more than `MAXIMUM_OFFSET`, no correction can hold the
+queue, and audio is lost again and again. The window warns of this. A source close
+below this limit can still leave one gap if sending starts before its speed is known.
+`LOSSLESS_PPM` in the test `crates/audio/tests/steered_clock_matrix.rs` is the error up
+to which the simulation loses nothing.
+
+`QUEUE_MILLISECONDS` sets the provisional input target, with a minimum of
+`SMALLEST_QUEUE`; this does not establish the total physical-to-receiver latency.
+Each FIFO publication carries its offered
 capture packet length alongside its samples and generation. The output keeps the
 largest packet observed for the current generation. Its effective steady target
-is at least that packet plus interpolation lookahead and one frame. Startup also
+is at least that packet plus a reserve for a late one. The reserve is `RESERVE_FRAMES`,
+or the interpolation lookahead and one frame if that is longer. Startup also
 reserves the current complete output callback at the maximum permitted resampling
 step. These reserves prevent output from exhausting a large packet before the
 next packet arrives, even when output callbacks are smaller than capture callbacks.
@@ -180,13 +190,14 @@ History is allocated before registration for the reserve and a complete packet
 crossing the startup threshold. Partial FIFO writes still report their rejected
 suffix; their reserve is bounded by FIFO capacity. A first unseen longer capture
 interval can still cause a genuine shortage before its packet size is learned.
-Real shortages preserve valid output, fade the boundary, emit silence for the
-missing frames, and re-prime interpolation history.
+Real shortages preserve valid output, fade the boundary, and emit silence for the
+missing frames. The interpolator then starts with a new history. With a steered
+clock, the packets that arrive next play unchanged after a fade-in.
 
 Routing is published as one atomic snapshot. Stop/Start, source timestamp
 discontinuities, and FIFO overflow advance its generation; older FIFO frames
 and interpolation history cannot cross into the new stream. Mute consumes
-audio normally and changes gain over 64 frames, avoiding a stale audio backlog
+audio normally and changes gain over `FADE_FRAMES`, avoiding a stale audio backlog
 on unmute. Input levels remain available before sending and while muted.
 `OutputGate` owns the mute of a running worker. The output callback and the
 displayed snapshot both read it, and `Config.muted` only stores the mute for the
@@ -200,7 +211,7 @@ active driver client reset the virtual clock and invalidate old generations.
 Multiple readers do not consume or erase each other's frames.
 
 Audio callbacks use preallocated storage and atomic observations. App-side DSP
-accepts at most 4096 frames per callback and 512 input channels. These data limits
+accepts at most `MAX_BLOCK` frames per callback and 512 input channels. These data limits
 do not guarantee a worst-case callback duration. Normal processing does not
 allocate, log, wait, or take mutexes. Native callback
 adapters reject concurrent DSP reentry. Native entry guards catch unexpected Rust panics as defense in depth when

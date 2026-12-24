@@ -1,7 +1,7 @@
 # Rules for changes to ChannelBridge
 
 The middle column shows where a rule comes from, and the right column what enforces it. `bash scripts/test.sh`
-runs all of it except the app build, and also fails if this file names a test or a file that does not exist.
+runs all of it except the app build. It also fails if a document names a test, a constant or a file that does not exist.
 
 When a review finds a mistake, fix it, then make it fail to compile, fail Clippy, or fail a test. Add a row if it can
 still happen. Drop a row when it no longer can.
@@ -15,9 +15,9 @@ still happen. Drop a row when it no longer can.
 | Send intent survives recovery, and a manual Stop wins over it | 7374d22, 9135d1b | `same_turn_manual_stop_wins_over_health_recovery_and_later_wake_can_resume`, `every_lifecycle_row_matches_the_lean_model` |
 | A change to the drift gains or the queue reserve must not cost a listener any frame | e960657, f261f65 | `slightly_slow_source_clock_never_interrupts_playback`, `packet_growth_keeps_its_reserve_for_thirty_seconds`, `history_fill_charges_late_retired_frames_to_its_work_allowance` |
 | The virtual clock follows the source, and samples pass unchanged. A speed change must not alter a timestamp that the HAL has seen | 0897694, 2655147 | `a_recording_has_the_bits_of_the_source`, `steered_clock_passes_every_sample_once`, `verification/Clock.lean`, `scripts/test_rust_driver.c` |
-| A limit or tuning value of the audio code has one name, and its comment says where the value comes from. Two copies of the 2000 ppm limit had to be changed together | 47db16b, ce63771 | `scripts/check-rust-style.sh` reports `unnamed-number` and `undocumented-number` |
+| A limit or tuning value of the audio code has one name, and its comment says where the value comes from. The limits stood as bare numbers in up to four places | 47db16b, ce63771 | `scripts/check-rust-style.sh` reports `unnamed-number` and `undocumented-number` |
 | A test of the clock correction runs up to the limit that the code accepts, and takes the limit from the code. Tests up to half of it missed a gap near the limit | ce63771, 0897694 | `LOSSLESS_PPM` and `EDGE_PPM` in `crates/audio/tests/steered_clock_matrix.rs` |
-| If the app cannot keep the audio whole, the window says so. A source beyond the correction once lost audio with "送出中" on the screen | 47db16b, 0897694 | `the_window_warns_only_of_a_source_that_the_correction_cannot_follow`, `a_source_beyond_the_correction_shows_before_a_failed_inventory` |
+| The window warns of a source that the correction cannot follow. It only said "送出中" while such a source lost audio | 47db16b, 0897694 | `the_window_warns_only_of_a_source_that_the_correction_cannot_follow`, `a_source_beyond_the_correction_shows_before_a_failed_inventory` |
 | After a shortage, keep what a late burst brought. Skipping it makes every further delay audible | 5804e9f | `late_callbacks_silence_no_more_than_with_the_resampler` |
 | A new stream starts with a full reserve, whatever speed the virtual clock still has and whatever an old packet left in the queue | e032861 | `a_restart_leaves_a_full_reserve` |
 | A control turn may read less only if any difference still leads to the full comparison in the same turn | 19a6ca9 | `verification/Control.lean`, `crates/macos/src/session_monitor.rs` |
@@ -30,6 +30,7 @@ still happen. Drop a row when it no longer can.
 | Match driver rate changes by request ID, and allow a retry after a rejection | 493ae6e, 8e4d08d | `scripts/test_rust_driver.c` |
 | The zero timestamp period is at least 10,923 frames | 7ac980c | `zero_timestamp_period_boundaries` |
 | Publish settings and reports atomically, without reusing a temporary name | 9185aa2 | `save_preserves_occupied_work_names_and_publishes_hidden_destinations` |
+| A document names the constant and does not repeat its number. The manuals still gave the filter and the reserve that 2655147 had replaced | 293472d, 2655147 | `scripts/check-docs.sh`, for `ARCHITECTURE.md` and `RUST_AUDIO_TEST.md` |
 | Scripts source `scripts/rust-env.sh`, because a Homebrew cargo ignores the pinned version | 8382a2f | `scripts/rust-env.sh` stops on another version. `scripts/build-rust-app.sh` stops if rustc could not strip the app |
 
 ## Judgment calls that no check covers

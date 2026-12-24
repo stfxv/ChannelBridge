@@ -4,6 +4,7 @@ use crate::capture::CaptureCallback;
 use crate::devices;
 use crate::devices::Stream;
 use crate::output::OutputCallback;
+use channelbridge_audio::MAX_BLOCK;
 use channelbridge_audio::capture_processor::CaptureProcessor;
 use channelbridge_audio::fifo;
 use channelbridge_audio::meters;
@@ -20,6 +21,12 @@ use std::error::Error;
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::sync::Arc;
+
+/// Audio that waits before the output, for packets that arrive late. Provisional: the margin that a
+/// real device needs has to be measured.
+const QUEUE_MILLISECONDS: usize = 16;
+/// Its least length in frames, for low rates.
+const SMALLEST_QUEUE: usize = 256;
 
 pub struct PreparedSession {
     pub capture: CaptureCallback,
@@ -103,10 +110,8 @@ impl PreparedSession {
         let routing = Arc::new(AtomicRouting::new(selection));
         let (writer, meters) = meters::meter_bank(layout.channels(), ticks_per_second)
             .ok_or("cannot allocate input meters")?;
-        // A provisional 16 ms input target. Actual latency/jitter margins must be
-        // measured, including driver's latency and filter history.
-        let target = (input_rate as usize * 16 / 1000).max(256);
-        let capacity = (target + 8192).next_power_of_two();
+        let target = (input_rate as usize * QUEUE_MILLISECONDS / 1000).max(SMALLEST_QUEUE);
+        let capacity = (target + 2 * MAX_BLOCK).next_power_of_two();
         let (producer, consumer) =
             fifo::stereo_queue(capacity).ok_or("cannot allocate input queue")?;
         let processor = CaptureProcessor::new(
@@ -174,7 +179,7 @@ fn validate_input_buffer_size(
     }
     Ok(())
 }
-/// Development session, restricted to the separate Rust test device UID.
+/// One input device and the virtual device of this build, `contract::DEPLOYMENT`.
 /// Both IOProcs keep running for preview/stop; sending is controlled atomically.
 pub struct TestSession {
     pub(crate) source_id: ObjectId,

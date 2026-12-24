@@ -16,12 +16,12 @@ bash scripts/test-rust.sh
 
 ## 実装
 
-- 自前の窓付きsinc補間。Kaiser β=12、基準の片幅96、係数表の密度512。表の線形補間と左右共通の重みを使い、DC利得を正規化する。係数表・作業履歴・FIFOは開始前に確保する。
-- ダウンサンプリング時は最大消費比に応じて帯域を制限する。細かなクロック補正のたびに係数を作り直さない。
+- 通常は、仮想デバイスの時計を入力機器の時計に合わせ、サンプルを1ビットも変えずに渡す。経路と時計の制御は[ARCHITECTURE.md](ARCHITECTURE.md)にある。
+- 時計を合わせられない古いドライバでは、自前の窓付きsinc補間で速度差を吸収する。フィルタの長さと形は `crates/audio/src/resample.rs` の `HALF_WIDTH`、`BETA`、`CUTOFF` が決める。係数表・作業履歴・FIFOは開始前に確保する。細かなクロック補正のたびに係数を作り直さない。
 - サンプル位置は整数のカーソルと0〜1の小数位相に分け、大きな絶対位置の浮動小数加算を避ける。
 - 機器のサンプル時刻と同じサンプルのホスト時刻から速度を推定する。コールバック到着時刻を機器の時計と混同しない。
-- FIFOと補間履歴を合算した充足量をゆっくり補正する。最大補正は±2000 ppm、変化速度は200 ppm/秒。後段のサンプル位置を飛ばさない。
-- 出力DSPへFIFO・補間・補正制御を接続。開始時は安全量を待つ。不足時は有効な出力の境界を64フレームで処理し、欠けた範囲だけ無音にする。旧履歴は再利用せず、CoreAudioの経路は再作成しない。
+- どちらの経路も、FIFOの充足量をゆっくり目標へ戻す。補正の上限は `MAXIMUM_OFFSET`、変化速度の上限は `MAXIMUM_SLEW` で、値の根拠は `crates/audio/src/drift.rs` のコメントにある。後段のサンプル位置を飛ばさない。
+- 開始時は安全量を待つ。不足時は有効な出力の境界を `FADE_FRAMES` かけて処理し、欠けた範囲だけ無音にする。CoreAudioの経路は再作成しない。
 
 方式の参照: Julius O. Smith著 [Windowed Sinc Interpolation](https://dsprelated.com/freebooks/pasp/Windowed_Sinc_Interpolation.html)。ChannelBridgeのコード・係数は新規実装で、既存リサンプラーの実装を取り込んでいない。
 
@@ -33,6 +33,13 @@ bash scripts/test-rust.sh
 cargo run --locked -p channelbridge-audio --example realtime_allocations
 cargo run --locked -p channelbridge-macos --example native_realtime_allocations
 cargo test --locked -p channelbridge-audio --features model-check model_tests
+```
+
+入力機器から仮想マイクの録音までのビット一致と、時計がずれた時の途切れは、次のテストが調べる。後者は時計の誤差、パケット長、開始位相を総当たりする。
+
+```sh
+cargo test --locked -p channelbridge-macos --test listener_output
+cargo test --locked --release -p channelbridge-audio --test steered_clock_matrix -- --include-ignored
 ```
 
 補間フィルターの利得、位相成分、帯域外の減衰を調べるには、release構成で応答格子のテストを実行する。出力DSPの処理時間は `render_timing` で測定する。測定区間にはFIFOの読み出しと補間を含む。物理入力から通話相手までの遅延は実機で測定する。
