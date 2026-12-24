@@ -2,6 +2,11 @@
 //! Each instance belongs to one callback. Observations are published separately
 //! by the future HAL adapter, rather than sharing mutable estimator state.
 
+/// The largest correction, as a share of the nominal rate.
+const MAXIMUM_OFFSET: f64 = 0.002;
+/// The largest change of the correction per second.
+const MAXIMUM_SLEW: f64 = 0.0002;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[must_use]
 pub enum Observation {
@@ -123,6 +128,10 @@ impl DriftController {
     }
 
     #[must_use]
+    pub(crate) fn nominal_step(&self) -> f64 {
+        self.nominal_step
+    }
+    #[must_use]
     pub fn correction_ppm(&self) -> f64 {
         self.correction * 1_000_000.0
     }
@@ -160,14 +169,210 @@ impl DriftController {
             (self.integrator + 0.02 * error_seconds * seconds).clamp(-0.0015, 0.0015);
         let requested = self.measured_speed - 1.0 + 0.1 * error_seconds + proposed_integrator;
         // Anti-windup: do not integrate further into the saturated direction.
-        if requested.abs() <= 0.002 || requested * error_seconds <= 0.0 {
+        if requested.abs() <= MAXIMUM_OFFSET || requested * error_seconds <= 0.0 {
             self.integrator = proposed_integrator;
         }
         let requested = (self.measured_speed - 1.0 + 0.1 * error_seconds + self.integrator)
-            .clamp(-0.002, 0.002);
-        let maximum_change = 0.0002 * seconds;
+            .clamp(-MAXIMUM_OFFSET, MAXIMUM_OFFSET);
+        let maximum_change = MAXIMUM_SLEW * seconds;
         self.correction += (requested - self.correction).clamp(-maximum_change, maximum_change);
         self.step()
+    }
+}
+
+/// Decides how fast the virtual device's clock must run to follow the source and to hold the
+/// queue at its wanted level. The samples then need no rate conversion.
+///
+/// The queue drains at the speed of that clock, so this is the same loop as `DriftController`
+/// with another actuator. Two things differ. The level comes from `Consumer::level`, which has
+/// no steps at packet arrivals. And the damping is critical, so that the clock approaches its
+/// speed without overshoot.
+pub(crate) struct ClockFollower {
+    offset: f64,
+    source_offset: f64,
+    integrator: f64,
+    filtered_error: f64,
+}
+
+impl ClockFollower {
+    const PROPORTIONAL: f64 = 0.1;
+    const INTEGRAL: f64 = Self::PROPORTIONAL * Self::PROPORTIONAL / 4.0;
+
+    /// `offset` is the one that the device's clock has now.
+    #[must_use]
+    pub(crate) fn new(offset: f64) -> Self {
+        Self {
+            offset: offset.clamp(-MAXIMUM_OFFSET, MAXIMUM_OFFSET),
+            source_offset: 0.0,
+            integrator: 0.0,
+            filtered_error: 0.0,
+        }
+    }
+
+    /// The queue starts again at its wanted level. The clock and what is known about it stay.
+    pub(crate) fn restart_level(&mut self) {
+        self.filtered_error = 0.0;
+    }
+
+    /// `error` is the queue level above the wanted one, in seconds. Without a queue to hold, the
+    /// clock only follows the source. `seconds` is the time since the last call.
+    pub(crate) fn update(&mut self, error: Option<f64>, seconds: f64, speed: Option<f64>) {
+        if let Some(speed) = speed.filter(|speed| (0.998..=1.002).contains(speed)) {
+            self.source_offset = speed - 1.0;
+        }
+        let base = self.source_offset + self.integrator;
+        let requested = if let Some(error) = error {
+            self.filtered_error += (error - self.filtered_error) * seconds / (0.5 + seconds);
+            let requested = base + Self::PROPORTIONAL * self.filtered_error;
+            // Anti-windup: do not integrate further into the saturated direction.
+            if requested.abs() <= MAXIMUM_OFFSET || requested * self.filtered_error <= 0.0 {
+                self.integrator = (self.integrator
+                    + Self::INTEGRAL * self.filtered_error * seconds)
+                    .clamp(-0.0015, 0.0015);
+            }
+            requested
+        } else {
+            base
+        };
+        let maximum_change = MAXIMUM_SLEW * seconds;
+        self.offset += (requested.clamp(-MAXIMUM_OFFSET, MAXIMUM_OFFSET) - self.offset)
+            .clamp(-maximum_change, maximum_change);
+    }
+
+    /// The offset from the nominal rate that the device's clock should have.
+    #[must_use]
+    pub(crate) fn offset(&self) -> f64 {
+        self.offset
+    }
+}
+
+/// Decides which wanted offsets are worth a request to the device. Each request crosses two
+/// processes. The queue forgives a small error of the speed for a second, but not a large one.
+#[derive(Debug, Default)]
+pub struct OffsetRequests {
+    sent_ppb: i32,
+    sent_tick: u64,
+}
+
+impl OffsetRequests {
+    const SMALLEST_PPB: u32 = 1_000;
+    const URGENT_PPB: u32 = 20_000;
+
+    /// `offset_ppb` is the one that the device's clock has now.
+    #[must_use]
+    pub fn new(offset_ppb: i32) -> Self {
+        Self {
+            sent_ppb: offset_ppb,
+            sent_tick: 0,
+        }
+    }
+
+    /// Whether to send this offset now.
+    #[must_use]
+    pub fn due(&self, wanted_ppb: i32, now_tick: u64, ticks_per_second: u64) -> bool {
+        let change = wanted_ppb.abs_diff(self.sent_ppb);
+        change >= Self::URGENT_PPB
+            || change >= Self::SMALLEST_PPB
+                && now_tick.saturating_sub(self.sent_tick) >= ticks_per_second
+    }
+
+    /// Records that the device took this offset.
+    pub fn sent(&mut self, offset_ppb: i32, now_tick: u64) {
+        self.sent_ppb = offset_ppb;
+        self.sent_tick = now_tick;
+    }
+}
+
+/// Notices a device whose clock does not run as asked, from the times that the HAL reports.
+pub(crate) struct ClockCheck {
+    sample_rate: f64,
+    ticks_per_second: u64,
+    anchor: Option<(u64, u64)>,
+    /// The lowest and highest offsets asked for in this second and in the ones before it. The
+    /// clock may still run at any of them, because a request takes effect after some time.
+    asked: [(f64, f64); Self::HISTORY],
+    history: usize,
+    tolerance: f64,
+    strikes: u32,
+}
+
+impl ClockCheck {
+    const HISTORY: usize = 8;
+    const STRIKES: u32 = 3;
+    const NOTHING_ASKED: (f64, f64) = (f64::MAX, f64::MIN);
+
+    /// `period_frames` is the time between two zero timestamps, and `block_frames` the longest
+    /// time between two looks of the HAL at them.
+    #[must_use]
+    pub(crate) fn new(
+        sample_rate: u32,
+        ticks_per_second: u64,
+        period_frames: u32,
+        block_frames: usize,
+    ) -> Self {
+        let period = f64::from(period_frames) / f64::from(sample_rate);
+        let block = block_frames as f64 / f64::from(sample_rate);
+        // The request waits for the control thread and for the end of a period. The HAL then
+        // needs another period to measure the new speed.
+        let delay = 2.0 * (period + block) + 0.5;
+        Self {
+            sample_rate: f64::from(sample_rate),
+            ticks_per_second,
+            anchor: None,
+            asked: [Self::NOTHING_ASKED; Self::HISTORY],
+            history: (delay.ceil() as usize + 1).clamp(2, Self::HISTORY),
+            // Until the HAL knows a new speed, it reckons with the old one. At the next zero
+            // timestamp it makes up for that, and the error of a period shows in one second.
+            tolerance: 0.0001 + MAXIMUM_SLEW * period * period,
+            strikes: 0,
+        }
+    }
+
+    /// `frame` and `tick` describe the same device sample. Returns whether the clock is still
+    /// believed to follow the requests.
+    #[must_use]
+    pub(crate) fn observe(&mut self, frame: u64, tick: u64, asked: f64) -> bool {
+        self.asked[0].0 = self.asked[0].0.min(asked);
+        self.asked[0].1 = self.asked[0].1.max(asked);
+        let Some((anchor_frame, anchor_tick)) = self.anchor else {
+            self.anchor = Some((frame, tick));
+            return true;
+        };
+        let (Some(frames), Some(ticks)) = (
+            frame.checked_sub(anchor_frame),
+            tick.checked_sub(anchor_tick),
+        ) else {
+            self.restart();
+            return true;
+        };
+        if ticks < self.ticks_per_second {
+            return true;
+        }
+        let seconds = ticks as f64 / self.ticks_per_second as f64;
+        let observed = frames as f64 / (seconds * self.sample_rate) - 1.0;
+        if seconds > 3.0 || observed.abs() > 0.01 {
+            // A sleep or a new time line. It says nothing about the speed.
+            self.restart();
+            return true;
+        }
+        let known = &self.asked[..self.history];
+        let low = known.iter().map(|range| range.0).fold(f64::MAX, f64::min);
+        let high = known.iter().map(|range| range.1).fold(f64::MIN, f64::max);
+        if (low - self.tolerance..=high + self.tolerance).contains(&observed) {
+            self.strikes = 0;
+        } else {
+            self.strikes += 1;
+        }
+        self.anchor = Some((frame, tick));
+        self.asked.rotate_right(1);
+        self.asked[0] = Self::NOTHING_ASKED;
+        self.strikes < Self::STRIKES
+    }
+
+    fn restart(&mut self) {
+        self.anchor = None;
+        self.asked = [Self::NOTHING_ASKED; Self::HISTORY];
+        self.strikes = 0;
     }
 }
 

@@ -1,11 +1,17 @@
 //! Virtual-output callback's owned DSP state. No OS APIs or shared mutable state.
+//!
+//! There are two ways to absorb the difference between the source's clock and the device's. If
+//! the device's clock can be steered, it follows the source, and samples pass unchanged. If not,
+//! as with an older driver, a resampler follows the source instead.
 use crate::StereoFrame;
-use crate::drift::DriftController;
+use crate::drift::{ClockCheck, ClockFollower, DriftController};
 use crate::fifo::Consumer;
 use crate::resample::StreamingResampler;
 
 const MAX_BLOCK: usize = 4096;
 const FADE_FRAMES: usize = 64;
+/// Frames that stay queued beyond one capture packet, for a packet that arrives late.
+const RESERVE_FRAMES: usize = 98;
 
 #[derive(Clone, Copy, Debug, Default)]
 #[must_use]
@@ -17,8 +23,36 @@ pub struct RenderReport {
     pub priming: bool,
 }
 
+/// The host time of an output callback.
+#[derive(Clone, Copy, Debug)]
+pub struct OutputTime {
+    pub now_tick: u64,
+    /// A sample of the device's time line and its host time, if the HAL reported both.
+    pub device: Option<(u64, u64)>,
+}
+
+/// What a device needs for its clock to be steered.
+#[derive(Clone, Copy, Debug)]
+pub struct SteerableClock {
+    pub ticks_per_second: u64,
+    /// A new speed starts after at most this many frames.
+    pub period_frames: u32,
+    /// The offset that the clock has now.
+    pub offset_ppb: i32,
+}
+
+struct Following {
+    clock: ClockFollower,
+    check: ClockCheck,
+    sample_rate: f64,
+    frames_per_tick: f64,
+}
+
 pub struct OutputProcessor {
     input: Consumer,
+    /// Empty once the device's clock turned out not to follow.
+    following: Option<Following>,
+    steers_clock: bool,
     resampler: StreamingResampler,
     controller: DriftController,
     scratch: Box<[StereoFrame]>,
@@ -59,6 +93,8 @@ impl OutputProcessor {
         scratch.resize(MAX_BLOCK, StereoFrame::SILENCE);
         Some(Self {
             input,
+            following: None,
+            steers_clock: false,
             resampler,
             controller,
             scratch: scratch.into_boxed_slice(),
@@ -73,9 +109,46 @@ impl OutputProcessor {
         })
     }
 
+    /// Passes samples unchanged and asks for `clock` to follow the source instead. The caller
+    /// carries `wanted_offset_ppb` to the device. Returns `None` for a zero tick frequency, or if
+    /// the two nominal rates differ.
+    #[must_use]
+    pub fn steering(mut self, sample_rate: u32, clock: SteerableClock) -> Option<Self> {
+        if clock.ticks_per_second == 0 || self.controller.nominal_step() != 1.0 {
+            return None;
+        }
+        let sample_rate_f = f64::from(sample_rate);
+        self.following = Some(Following {
+            clock: ClockFollower::new(f64::from(clock.offset_ppb) * 1e-9),
+            check: ClockCheck::new(
+                sample_rate,
+                clock.ticks_per_second,
+                clock.period_frames,
+                MAX_BLOCK,
+            ),
+            sample_rate: sample_rate_f,
+            frames_per_tick: sample_rate_f / clock.ticks_per_second as f64,
+        });
+        self.steers_clock = true;
+        Some(self)
+    }
+
+    /// The offset that the device's clock should have, or `None` if it is not to be steered.
+    #[must_use]
+    pub fn wanted_offset_ppb(&self) -> Option<i32> {
+        self.steers_clock.then(|| {
+            self.following
+                .as_ref()
+                .map_or(0, |following| (following.clock.offset() * 1e9) as i32)
+        })
+    }
+
     #[must_use]
     pub fn correction_ppm(&self) -> f64 {
-        self.controller.correction_ppm()
+        self.following.as_ref().map_or_else(
+            || self.controller.correction_ppm(),
+            |following| following.clock.offset() * 1e6,
+        )
     }
     #[must_use]
     pub fn fifo_frames(&self) -> usize {
@@ -105,18 +178,28 @@ impl OutputProcessor {
         self.controller.reset();
         self.active = false;
         self.fade_position = 0;
-        let discarded = self.input.pop_generation(&mut [], generation).discarded;
+        self.retire_old_frames()
+    }
+
+    fn retire_old_frames(&mut self) -> usize {
+        let discarded = self
+            .input
+            .pop_generation(&mut [], self.generation)
+            .discarded;
         self.stale_discarded = self.stale_discarded.saturating_add(discarded as u64);
         discarded
     }
 
+    #[must_use]
+    fn reserve(&self) -> usize {
+        RESERVE_FRAMES.max(self.resampler.lookahead_frames() + 1)
+    }
+
     fn observe_publication(&mut self, publication_frames: usize) {
         self.publication_frames = self.publication_frames.max(publication_frames);
-        let target = self.requested_target.max(
-            self.publication_frames.min(self.input.capacity())
-                + self.resampler.lookahead_frames()
-                + 1,
-        );
+        let target = self
+            .requested_target
+            .max(self.publication_frames.min(self.input.capacity()) + self.reserve());
         if target != self.target {
             self.target = target;
             self.controller.retarget(target);
@@ -169,6 +252,16 @@ impl OutputProcessor {
         output: &mut [StereoFrame],
         source_speed: Option<f64>,
     ) -> RenderReport {
+        self.render_at(output, source_speed, None)
+    }
+
+    /// As `render`. The time of the callback lets a steered clock hold the queue level exactly.
+    pub fn render_at(
+        &mut self,
+        output: &mut [StereoFrame],
+        source_speed: Option<f64>,
+        time: Option<OutputTime>,
+    ) -> RenderReport {
         output.fill(StereoFrame::SILENCE);
         if output.is_empty() || output.len() > MAX_BLOCK {
             return RenderReport {
@@ -176,6 +269,100 @@ impl OutputProcessor {
                 ..Default::default()
             };
         }
+        if let Some(following) = self.following.take() {
+            self.pass_through(following, output, source_speed, time)
+        } else {
+            self.resample(output, source_speed)
+        }
+    }
+
+    /// Keeps the device's clock on the source's while nothing is sent, so that it is already
+    /// right when sending starts.
+    pub fn idle(&mut self, frames: usize, source_speed: Option<f64>) {
+        if let Some(following) = &mut self.following {
+            let seconds = frames as f64 / following.sample_rate;
+            following.clock.update(None, seconds, source_speed);
+        }
+    }
+
+    fn pass_through(
+        &mut self,
+        mut following: Following,
+        output: &mut [StereoFrame],
+        source_speed: Option<f64>,
+        time: Option<OutputTime>,
+    ) -> RenderReport {
+        let queued = self.queued();
+        let packet = self.publication_frames as f64;
+        // A packet is on its way for half its length on average.
+        let wanted = self.target as f64 + packet / 2.0;
+        let level = time
+            .and_then(|time| {
+                // Longer than any time between two packets.
+                let limit = (following.sample_rate / 4.0).max(2.0 * MAX_BLOCK as f64);
+                self.input
+                    .level(time.now_tick, following.frames_per_tick, limit)
+            })
+            .unwrap_or(queued as f64 + packet / 2.0);
+        let mut excess = level - output.len() as f64 - wanted;
+        let mut report = RenderReport::default();
+        if !self.active {
+            if queued < output.len() || excess < 0.0 {
+                let seconds = output.len() as f64 / following.sample_rate;
+                following.clock.update(None, seconds, source_speed);
+                self.following = Some(following);
+                report.queued_input = queued;
+                report.priming = queued <= self.input.capacity() - output.len();
+                if !report.priming {
+                    report.missing = output.len();
+                }
+                return report;
+            }
+            // Nothing is audible yet, so start at exactly the wanted level.
+            self.retire_old_frames();
+            let skipped = (excess as usize).min(queued - output.len());
+            self.input.skip(skipped);
+            excess -= skipped as f64;
+            following.clock.restart_level();
+            self.active = true;
+            self.fade_position = 0;
+        }
+        let popped = self.input.pop_generation(output, self.generation);
+        self.stale_discarded = self.stale_discarded.saturating_add(popped.discarded as u64);
+        report.produced = popped.received;
+        report.missing = output.len() - popped.received;
+        report.queued_input = self.queued();
+        self.fade_in(&mut output[..popped.received]);
+        let seconds = output.len() as f64 / following.sample_rate;
+        let error = (report.missing == 0).then_some(excess / following.sample_rate);
+        following.clock.update(error, seconds, source_speed);
+        let follows = time
+            .and_then(|time| time.device)
+            .is_none_or(|(frame, tick)| {
+                following
+                    .check
+                    .observe(frame, tick, following.clock.offset())
+            });
+        if report.missing != 0 || !follows {
+            fade_out(&mut output[..popped.received]);
+            self.active = false;
+        }
+        if follows {
+            self.following = Some(following);
+        }
+        report
+    }
+
+    fn fade_in(&mut self, output: &mut [StereoFrame]) {
+        for frame in output.iter_mut().take(FADE_FRAMES - self.fade_position) {
+            self.fade_position += 1;
+            let gain = self.fade_position as f32 / FADE_FRAMES as f32;
+            frame.left *= gain;
+            frame.right *= gain;
+        }
+    }
+
+    fn resample(&mut self, output: &mut [StereoFrame], source_speed: Option<f64>) -> RenderReport {
         let consumption = (output.len() as f64 * self.maximum_step).ceil() as usize;
         let required = consumption + self.resampler.lookahead_frames() + 1;
         if required > self.input.capacity() {
@@ -190,9 +377,10 @@ impl OutputProcessor {
         if !self.active {
             self.fill_history(&mut budget);
             let queued = self.queued();
+            let packet = self.publication_frames.min(self.input.capacity());
             let startup = self
                 .requested_target
-                .max(self.publication_frames.min(self.input.capacity()) + required);
+                .max(packet + consumption + self.reserve());
             if queued < startup {
                 return RenderReport {
                     queued_input: queued,
@@ -213,26 +401,12 @@ impl OutputProcessor {
                 break;
             }
         }
-        let produced_frames = output.iter_mut().take(produced);
-        for frame in produced_frames {
-            if self.fade_position < FADE_FRAMES {
-                self.fade_position += 1;
-                let gain = self.fade_position as f32 / FADE_FRAMES as f32;
-                frame.left *= gain;
-                frame.right *= gain;
-            }
-        }
+        self.fade_in(&mut output[..produced]);
         let missing = output.len() - produced;
         let queued = self.queued();
         let mut dropped = 0;
         if missing != 0 {
-            let fade = produced.min(FADE_FRAMES);
-            let fade_frames = output[produced - fade..produced].iter_mut().enumerate();
-            for (index, frame) in fade_frames {
-                let gain = (fade - index - 1) as f32 / fade as f32;
-                frame.left *= gain;
-                frame.right *= gain;
-            }
+            fade_out(&mut output[..produced]);
             dropped = self.resampler.queued_input_frames();
             self.resampler.reset();
             self.active = false;
@@ -246,6 +420,17 @@ impl OutputProcessor {
             queued_input: queued,
             priming: false,
         }
+    }
+}
+
+/// Fades the last frames before a gap down to silence.
+fn fade_out(output: &mut [StereoFrame]) {
+    let fade = output.len().min(FADE_FRAMES);
+    let start = output.len() - fade;
+    for (index, frame) in output[start..].iter_mut().enumerate() {
+        let gain = (fade - index - 1) as f32 / fade as f32;
+        frame.left *= gain;
+        frame.right *= gain;
     }
 }
 
@@ -424,7 +609,7 @@ mod tests {
             assert!(audible_blocks >= 14);
             assert_eq!(
                 processor.target_frames(),
-                target.max(frames + processor.resampler.lookahead_frames() + 1)
+                target.max(frames + RESERVE_FRAMES)
             );
         }
     }
