@@ -1,11 +1,36 @@
 //! Clock estimation and slow queue feedback, independent of macOS APIs.
-//! Each instance belongs to one callback. Observations are published separately
-//! by the future HAL adapter, rather than sharing mutable estimator state.
+//! Each instance belongs to one callback. `source_clock.rs` in the native crate publishes the
+//! observations, rather than sharing mutable estimator state.
+//!
+//! Each constant says where its value comes from. "Chosen" means that nobody derived or measured
+//! it. The simulations in `tests` lose no frame with these values.
+use crate::MAX_BLOCK;
+use crate::device_clock::MAXIMUM_OFFSET_PPB;
+use std::ops::RangeInclusive;
 
-/// The largest correction, as a share of the nominal rate.
-const MAXIMUM_OFFSET: f64 = 0.002;
-/// The largest change of the correction per second.
+/// Parts per million in one.
+pub const PPM: f64 = 1e6;
+/// Parts per billion in one.
+pub(crate) const PPB: f64 = 1e9;
+/// The largest correction, as a share of the nominal rate. It is the limit of the device's clock.
+pub const MAXIMUM_OFFSET: f64 = MAXIMUM_OFFSET_PPB as f64 / PPB;
+/// The source speeds that a correction can follow, relative to the nominal rate.
+pub const FOLLOWED_SPEEDS: RangeInclusive<f64> = 1.0 - MAXIMUM_OFFSET..=1.0 + MAXIMUM_OFFSET;
+/// The speeds that a clock can have. Another one means that the time line broke. Chosen.
+pub const PLAUSIBLE_SPEEDS: RangeInclusive<f64> = 0.99..=1.01;
+/// Seconds between two time stamps after which they say nothing about the speed. Chosen.
+const LONGEST_WINDOW: f64 = 3.0;
+/// The largest change of the correction per second. It keeps the pitch from jumping when a
+/// callback is late. Chosen.
 const MAXIMUM_SLEW: f64 = 0.0002;
+/// Time constant in seconds of the source's measured speed. Chosen.
+const SPEED_SMOOTHING: f64 = 2.0;
+/// Time constant in seconds of the measured queue level. Chosen.
+const LEVEL_SMOOTHING: f64 = 0.5;
+/// Correction per second of audio above the wanted level. Chosen. Two lower values lost frames.
+const PROPORTIONAL: f64 = 0.1;
+/// The largest correction that the level loop learns on top of the measured speed. Chosen.
+const INTEGRATOR_LIMIT: f64 = 0.0015;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[must_use]
@@ -76,11 +101,11 @@ impl ClockEstimator {
         }
         let seconds = ticks as f64 / self.ticks_per_second as f64;
         let observed_speed = (frame - anchor_frame) as f64 / (seconds * self.nominal_rate);
-        if seconds > 3.0 || !(0.99..=1.01).contains(&observed_speed) {
+        if seconds > LONGEST_WINDOW || !PLAUSIBLE_SPEEDS.contains(&observed_speed) {
             self.reanchor(frame, tick);
             return Observation::Discontinuity;
         }
-        let alpha = seconds / (2.0 + seconds);
+        let alpha = seconds / (SPEED_SMOOTHING + seconds);
         self.speed += (observed_speed - self.speed) * alpha;
         self.anchor = Some((frame, tick));
         self.last = Some((frame, tick));
@@ -101,6 +126,9 @@ pub struct DriftController {
 }
 
 impl DriftController {
+    /// Correction per second and per second of audio above the wanted level. Chosen.
+    const INTEGRAL: f64 = 0.02;
+
     /// target is total pending input in FIFO + resampler working history.
     /// Caller sizes it for its block size, filter lookahead and arrival jitter.
     /// Returns `None` for zero rates, a zero target, or a target above prepared storage.
@@ -133,7 +161,7 @@ impl DriftController {
     }
     #[must_use]
     pub fn correction_ppm(&self) -> f64 {
-        self.correction * 1_000_000.0
+        self.correction * PPM
     }
     pub fn reset(&mut self) {
         self.filtered_queue = self.target;
@@ -155,25 +183,25 @@ impl DriftController {
     /// Queue feedback is low-pass filtered; correction has both absolute and
     /// slew limits, so a scheduling fluctuation cannot jump the sample position.
     pub fn update(&mut self, queued_input: usize, output_frames: usize, speed: Option<f64>) -> f64 {
-        if output_frames == 0 || output_frames > 4096 || queued_input > self.pending_limit {
+        if output_frames == 0 || output_frames > MAX_BLOCK || queued_input > self.pending_limit {
             return self.step();
         }
-        if let Some(speed) = speed.filter(|s| s.is_finite() && (0.998..=1.002).contains(s)) {
+        if let Some(speed) = speed.filter(|speed| FOLLOWED_SPEEDS.contains(speed)) {
             self.measured_speed = speed;
         }
         let seconds = output_frames as f64 / self.output_rate;
-        let alpha = seconds / (0.5 + seconds);
+        let alpha = seconds / (LEVEL_SMOOTHING + seconds);
         self.filtered_queue += (queued_input as f64 - self.filtered_queue) * alpha;
         let error_seconds = (self.filtered_queue - self.target) / self.input_rate;
-        let proposed_integrator =
-            (self.integrator + 0.02 * error_seconds * seconds).clamp(-0.0015, 0.0015);
-        let requested = self.measured_speed - 1.0 + 0.1 * error_seconds + proposed_integrator;
+        let proposed_integrator = (self.integrator + Self::INTEGRAL * error_seconds * seconds)
+            .clamp(-INTEGRATOR_LIMIT, INTEGRATOR_LIMIT);
+        let base = self.measured_speed - 1.0 + PROPORTIONAL * error_seconds;
+        let requested = base + proposed_integrator;
         // Anti-windup: do not integrate further into the saturated direction.
         if requested.abs() <= MAXIMUM_OFFSET || requested * error_seconds <= 0.0 {
             self.integrator = proposed_integrator;
         }
-        let requested = (self.measured_speed - 1.0 + 0.1 * error_seconds + self.integrator)
-            .clamp(-MAXIMUM_OFFSET, MAXIMUM_OFFSET);
+        let requested = (base + self.integrator).clamp(-MAXIMUM_OFFSET, MAXIMUM_OFFSET);
         let maximum_change = MAXIMUM_SLEW * seconds;
         self.correction += (requested - self.correction).clamp(-maximum_change, maximum_change);
         self.step()
@@ -195,8 +223,9 @@ pub(crate) struct ClockFollower {
 }
 
 impl ClockFollower {
-    const PROPORTIONAL: f64 = 0.1;
-    const INTEGRAL: f64 = Self::PROPORTIONAL * Self::PROPORTIONAL / 4.0;
+    /// The level falls by the correction, so its error e follows e'' + P e' + I e = 0. The two
+    /// solutions meet, and nothing overshoots, if I is P squared over four.
+    const INTEGRAL: f64 = PROPORTIONAL * PROPORTIONAL / 4.0;
 
     /// `offset` is the one that the device's clock has now.
     #[must_use]
@@ -225,18 +254,19 @@ impl ClockFollower {
     /// `error` is the queue level above the wanted one, in seconds. Without a queue to hold, the
     /// clock only follows the source. `seconds` is the time since the last call.
     pub(crate) fn update(&mut self, error: Option<f64>, seconds: f64, speed: Option<f64>) {
-        if let Some(speed) = speed.filter(|speed| (0.998..=1.002).contains(speed)) {
+        if let Some(speed) = speed.filter(|speed| FOLLOWED_SPEEDS.contains(speed)) {
             self.source_offset = speed - 1.0;
         }
         let base = self.source_offset + self.integrator;
         let requested = if let Some(error) = error {
-            self.filtered_error += (error - self.filtered_error) * seconds / (0.5 + seconds);
-            let requested = base + Self::PROPORTIONAL * self.filtered_error;
+            self.filtered_error +=
+                (error - self.filtered_error) * seconds / (LEVEL_SMOOTHING + seconds);
+            let requested = base + PROPORTIONAL * self.filtered_error;
             // Anti-windup: do not integrate further into the saturated direction.
             if requested.abs() <= MAXIMUM_OFFSET || requested * self.filtered_error <= 0.0 {
                 self.integrator = (self.integrator
                     + Self::INTEGRAL * self.filtered_error * seconds)
-                    .clamp(-0.0015, 0.0015);
+                    .clamp(-INTEGRATOR_LIMIT, INTEGRATOR_LIMIT);
             }
             requested
         } else {
@@ -263,7 +293,10 @@ pub struct OffsetRequests {
 }
 
 impl OffsetRequests {
+    /// A smaller change is not worth a request. In a second it moves the queue by a twentieth of a
+    /// frame at 48 kHz.
     const SMALLEST_PPB: u32 = 1_000;
+    /// In a second this moves the queue by one frame at 48 kHz.
     const URGENT_PPB: u32 = 20_000;
 
     /// Whether to send this offset now. The first one always goes out.
@@ -297,8 +330,14 @@ pub(crate) struct ClockCheck {
 }
 
 impl ClockCheck {
+    /// Covers the delay below for a period at 8 kHz, the lowest rate.
     const HISTORY: usize = 8;
+    /// Seconds in a row that must disagree. Chosen.
     const STRIKES: u32 = 3;
+    /// Seconds for the control thread to carry a request to the driver. Chosen.
+    const CONTROL_DELAY: f64 = 0.5;
+    /// The error of the HAL's times. Chosen.
+    const TIMING_ERROR: f64 = 0.0001;
     const NOTHING_ASKED: (f64, f64) = (f64::MAX, f64::MIN);
 
     /// `period_frames` is the time between two zero timestamps, and `block_frames` the longest
@@ -314,7 +353,7 @@ impl ClockCheck {
         let block = block_frames as f64 / f64::from(sample_rate);
         // The request waits for the control thread and for the end of a period. The HAL then
         // needs another period to measure the new speed.
-        let delay = 2.0 * (period + block) + 0.5;
+        let delay = 2.0 * (period + block) + Self::CONTROL_DELAY;
         Self {
             sample_rate: f64::from(sample_rate),
             ticks_per_second,
@@ -323,7 +362,7 @@ impl ClockCheck {
             history: (delay.ceil() as usize + 1).clamp(2, Self::HISTORY),
             // Until the HAL knows a new speed, it reckons with the old one. At the next zero
             // timestamp it makes up for that, and the error of a period shows in one second.
-            tolerance: 0.0001 + MAXIMUM_SLEW * period * period,
+            tolerance: Self::TIMING_ERROR + MAXIMUM_SLEW * period * period,
             strikes: 0,
         }
     }
@@ -349,8 +388,9 @@ impl ClockCheck {
             return true;
         }
         let seconds = ticks as f64 / self.ticks_per_second as f64;
-        let observed = frames as f64 / (seconds * self.sample_rate) - 1.0;
-        if seconds > 3.0 || observed.abs() > 0.01 {
+        let speed = frames as f64 / (seconds * self.sample_rate);
+        let observed = speed - 1.0;
+        if seconds > LONGEST_WINDOW || !PLAUSIBLE_SPEEDS.contains(&speed) {
             // A sleep or a new time line. It says nothing about the speed.
             self.restart();
             return true;

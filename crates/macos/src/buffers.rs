@@ -1,5 +1,5 @@
 //! HAL buffer validation. Construct borrows only for the current callback.
-pub(crate) const MAX_CALLBACK_FRAMES: u32 = 4096;
+pub(crate) const MAX_CALLBACK_FRAMES: u32 = channelbridge_audio::MAX_BLOCK as u32;
 use crate::devices::Error;
 use channelbridge_audio::Channel;
 use channelbridge_hal_abi as hal_abi;

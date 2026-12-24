@@ -3,15 +3,19 @@
 //! There are two ways to absorb the difference between the source's clock and the device's. If
 //! the device's clock can be steered, it follows the source, and samples pass unchanged. If not,
 //! as with an older driver, a resampler follows the source instead.
+use crate::MAX_BLOCK;
 use crate::StereoFrame;
-use crate::drift::{ClockCheck, ClockFollower, DriftController};
+use crate::drift::{ClockCheck, ClockFollower, DriftController, FOLLOWED_SPEEDS, PPB, PPM};
 use crate::fifo::Consumer;
 use crate::resample::StreamingResampler;
 
-const MAX_BLOCK: usize = 4096;
-const FADE_FRAMES: usize = 64;
+/// Frames that a gain needs from silence to full level.
+pub const FADE_FRAMES: usize = 64;
 /// Frames that stay queued beyond one capture packet, for a packet that arrives late.
 const RESERVE_FRAMES: usize = 98;
+/// Seconds without a packet after which the capture counts as stopped. Chosen, and longer than any
+/// time between two packets.
+const LONGEST_WAIT: f64 = 0.25;
 
 #[derive(Clone, Copy, Debug, Default)]
 #[must_use]
@@ -80,7 +84,7 @@ impl OutputProcessor {
     /// of threshold overshoot before either callback starts.
     #[must_use]
     pub fn new(input: Consumer, input_rate: u32, output_rate: u32, target: usize) -> Option<Self> {
-        let maximum_step = f64::from(input_rate) / f64::from(output_rate) * 1.002;
+        let maximum_step = f64::from(input_rate) / f64::from(output_rate) * FOLLOWED_SPEEDS.end();
         let maximum_consumption = (MAX_BLOCK as f64 * maximum_step).ceil() as usize;
         let future_capacity = input
             .capacity()
@@ -124,7 +128,7 @@ impl OutputProcessor {
         }
         let sample_rate_f = f64::from(sample_rate);
         self.following = Some(Following {
-            clock: ClockFollower::new(f64::from(clock.offset_ppb) * 1e-9),
+            clock: ClockFollower::new(f64::from(clock.offset_ppb) / PPB),
             check: ClockCheck::new(
                 sample_rate,
                 clock.ticks_per_second,
@@ -144,7 +148,7 @@ impl OutputProcessor {
         self.steers_clock.then(|| {
             self.following
                 .as_ref()
-                .map_or(0, |following| (following.clock.offset() * 1e9) as i32)
+                .map_or(0, |following| (following.clock.offset() * PPB) as i32)
         })
     }
 
@@ -152,7 +156,7 @@ impl OutputProcessor {
     pub fn correction_ppm(&self) -> f64 {
         self.following.as_ref().map_or_else(
             || self.controller.correction_ppm(),
-            |following| following.clock.offset() * 1e6,
+            |following| following.clock.offset() * PPM,
         )
     }
     #[must_use]
@@ -317,8 +321,7 @@ impl OutputProcessor {
         let wanted = self.target as f64 + packet / 2.0;
         let level = time
             .and_then(|time| {
-                // Longer than any time between two packets.
-                let limit = (following.sample_rate / 4.0).max(2.0 * MAX_BLOCK as f64);
+                let limit = (following.sample_rate * LONGEST_WAIT).max(2.0 * MAX_BLOCK as f64);
                 self.input
                     .level(time.now_tick, following.frames_per_tick, limit)
             })

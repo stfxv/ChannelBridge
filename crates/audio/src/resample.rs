@@ -10,11 +10,14 @@ use crate::StereoFrame;
 /// formula asks for 77 weights to fall by 100 dB between 5/12 and 1/2 of the input rate.
 const HALF_WIDTH: usize = 40;
 const PHASES: usize = 512;
+/// The shape of the window. The same formula gives 0.1102 (100 - 8.7) for 100 dB.
 const BETA: f64 = 10.06;
 /// The middle of that transition, as a share of half the input rate.
 const CUTOFF: f64 = 11.0 / 12.0;
 /// Weights that one pass of the inner loop applies. A row is a whole number of passes.
 const LANES: usize = 8;
+/// From 768 kHz to 8 kHz, the limits of the supported rates, a step is 96.
+const LARGEST_STEP: f64 = 128.0;
 
 /// The weights of one input frame at one phase, and their change up to the next phase.
 #[derive(Clone, Copy, Default)]
@@ -39,7 +42,8 @@ impl SincKernel {
     /// or a failed reservation of the coefficient table.
     #[must_use]
     pub fn new(maximum_step: f64) -> Option<Self> {
-        if !maximum_step.is_finite() || !(1.0 / 128.0..=128.0).contains(&maximum_step) {
+        if !maximum_step.is_finite() || !(1.0 / LARGEST_STEP..=LARGEST_STEP).contains(&maximum_step)
+        {
             return None;
         }
         // A larger step stretches the filter over more input frames. Its phases may then be
@@ -124,9 +128,9 @@ fn bessel_i0(x: f64) -> f64 {
     let mut sum = 1.0;
     let mut term = 1.0;
     for index in 1..=64 {
-        term *= x * x / (4.0 * f64::from(index * index));
+        term *= (x / 2.0 / f64::from(index)).powi(2);
         sum += term;
-        if term < sum * 1e-16 {
+        if term < sum * f64::EPSILON {
             break;
         }
     }

@@ -2,6 +2,7 @@
 //! The HAL adapter supplies validated float samples, not OS pointers.
 use crate::Channel;
 use crate::FramePosition;
+use crate::MAX_BLOCK;
 use crate::StereoFrame;
 use crate::drift::ClockEstimator;
 use crate::drift::Observation;
@@ -44,7 +45,7 @@ pub struct CaptureProcessor {
 impl CaptureProcessor {
     /// Takes ownership of the meter writer and queue producer for one callback.
     /// Returns `None` for a zero sample rate or tick frequency, or a failed
-    /// reservation of the 4096-frame scratch buffer.
+    /// reservation of the scratch buffer.
     #[must_use]
     pub fn new(
         routing: Arc<AtomicRouting>,
@@ -55,8 +56,8 @@ impl CaptureProcessor {
     ) -> Option<Self> {
         let clock = ClockEstimator::new(sample_rate, ticks_per_second)?;
         let mut scratch = Vec::new();
-        scratch.try_reserve_exact(4096).ok()?;
-        scratch.resize(4096, StereoFrame::SILENCE);
+        scratch.try_reserve_exact(MAX_BLOCK).ok()?;
+        scratch.resize(MAX_BLOCK, StereoFrame::SILENCE);
         Some(Self {
             routing,
             meters,

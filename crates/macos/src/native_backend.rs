@@ -8,6 +8,7 @@ use crate::session_monitor::LiveHal;
 use crate::session_monitor::SessionDevices;
 use crate::session_monitor::SessionMonitor;
 use crate::session_monitor::Turn;
+use channelbridge_audio::drift::PPM;
 use channelbridge_audio::routing::{Mode, Selection};
 use channelbridge_core::Config;
 use channelbridge_core::controller::Backend;
@@ -305,9 +306,7 @@ impl Backend for NativeBackend {
             capture_discontinuities: capture.discontinuities,
             capture_unavailable_channel: capture.unavailable_channel,
             capture_clock_generation: capture.clock_generation,
-            observed_source_speed_ppm: capture
-                .source_speed
-                .map(|speed| (speed - 1.0) * 1_000_000.0),
+            observed_source_speed_ppm: capture.source_speed.map(|speed| (speed - 1.0) * PPM),
             capture_failed: capture.failed,
             output_callbacks: output.callbacks,
             output_rejected: output.rejected,

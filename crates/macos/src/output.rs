@@ -2,8 +2,9 @@
 use crate::buffers;
 use crate::callback_gate::CallbackGate;
 use crate::source_clock::SourceClock;
+use channelbridge_audio::MAX_BLOCK;
 use channelbridge_audio::StereoFrame;
-use channelbridge_audio::output_processor::{OutputProcessor, OutputTime};
+use channelbridge_audio::output_processor::{FADE_FRAMES, OutputProcessor, OutputTime};
 use channelbridge_audio::routing::AtomicRouting;
 use channelbridge_core::worker::OutputGate;
 use channelbridge_hal_abi::AudioBufferList;
@@ -14,6 +15,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicI64;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+
+/// The change of the mute gain per frame.
+const GAIN_STEP: f32 = 1.0 / FADE_FRAMES as f32;
 
 struct State {
     processor: OutputProcessor,
@@ -73,8 +77,8 @@ impl OutputCallback {
     #[must_use]
     pub fn new(processor: OutputProcessor, routing: Arc<AtomicRouting>) -> Option<Self> {
         let mut scratch = Vec::new();
-        scratch.try_reserve_exact(4096).ok()?;
-        scratch.resize(4096, StereoFrame::SILENCE);
+        scratch.try_reserve_exact(MAX_BLOCK).ok()?;
+        scratch.resize(MAX_BLOCK, StereoFrame::SILENCE);
         let buffered_target = processor.target_frames() as u64;
         Some(Self {
             source_clock: Arc::new(SourceClock::default()),
@@ -200,9 +204,9 @@ impl OutputCallback {
                     break;
                 };
                 state.gain = if state.gain < target {
-                    (state.gain + 1.0 / 64.0).min(target)
+                    (state.gain + GAIN_STEP).min(target)
                 } else {
-                    (state.gain - 1.0 / 64.0).max(target)
+                    (state.gain - GAIN_STEP).max(target)
                 };
                 *destination = [frame.left * state.gain, frame.right * state.gain];
             }

@@ -17,3 +17,6 @@ pub mod routing;
 pub mod timeline_ring;
 
 pub use frame::{Channel, FramePosition, StereoFrame};
+
+/// The most frames that one callback may bring or take.
+pub const MAX_BLOCK: usize = 4096;
