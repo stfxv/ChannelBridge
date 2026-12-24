@@ -320,6 +320,7 @@ impl Backend for NativeBackend {
             output_priming_callbacks: output.priming_callbacks,
             output_dropped_lookahead_frames: output.dropped_lookahead,
             output_rendered_frames: output.rendered_frames,
+            output_copied_frames: output.copied_frames,
             fifo_current_frames: output.fifo_current,
             fifo_min_frames: output.fifo_min,
             fifo_max_frames: output.fifo_max,

@@ -71,10 +71,14 @@ pub struct AudioDiagnostics {
     pub output_priming_callbacks: u64,
     pub output_dropped_lookahead_frames: u64,
     pub output_rendered_frames: u64,
+    /// Rendered frames that did not pass through the resampler, because the virtual device's clock
+    /// follows the source.
+    pub output_copied_frames: u64,
     pub fifo_current_frames: Option<u64>,
     pub fifo_min_frames: Option<u64>,
     pub fifo_max_frames: Option<u64>,
     pub buffered_input_target_frames: u64,
+    /// The offset asked of the virtual device's clock, or the resampler's while no frame is copied.
     pub correction_ppm: Option<f64>,
     /// Latest accepted output block after fades/mute. None means unobserved or invalid;
     /// [None, None] inside Some represents known stereo silence (-infinity).

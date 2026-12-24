@@ -17,6 +17,8 @@ const RESERVE_FRAMES: usize = 98;
 #[must_use]
 pub struct RenderReport {
     pub produced: usize,
+    /// Produced frames that did not pass through the resampler.
+    pub copied: usize,
     pub missing: usize,
     pub dropped_lookahead: usize,
     pub queued_input: usize,
@@ -356,6 +358,7 @@ impl OutputProcessor {
         let mut budget = self.input.capacity() + output.len();
         self.fill_history(&mut budget);
         report.produced = self.resampler.pass(output);
+        report.copied = report.produced;
         report.missing = output.len() - report.produced;
         report.queued_input = self.queued();
         self.fade_in(&mut output[..report.produced]);
@@ -438,6 +441,7 @@ impl OutputProcessor {
         }
         RenderReport {
             produced,
+            copied: 0,
             missing,
             dropped_lookahead: dropped,
             queued_input: queued,

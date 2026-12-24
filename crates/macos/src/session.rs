@@ -605,6 +605,10 @@ mod tests {
             if !steady.iter().all(at_level) {
                 gaps.push((rate, packet, clock));
             }
+            // The exported diagnostics tell the owner which of the two paths plays.
+            let played = session.output.stats();
+            let copied = clock.map_or(0, |_| played.rendered_frames);
+            assert_eq!(played.copied_frames, copied, "{rate} {packet} {clock:?}");
         }
         assert!(gaps.is_empty(), "gaps at (rate, packet, clock): {gaps:?}");
     }

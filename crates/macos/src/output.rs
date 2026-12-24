@@ -33,6 +33,7 @@ pub struct OutputCallback {
     priming_callbacks: AtomicU64,
     dropped_lookahead: AtomicU64,
     rendered_frames: AtomicU64,
+    copied_frames: AtomicU64,
     fifo_current: AtomicU64,
     fifo_min: AtomicU64,
     fifo_max: AtomicU64,
@@ -57,6 +58,8 @@ pub struct OutputStats {
     pub priming_callbacks: u64,
     pub dropped_lookahead: u64,
     pub rendered_frames: u64,
+    /// Rendered frames that did not pass through the resampler.
+    pub copied_frames: u64,
     pub fifo_current: Option<u64>,
     pub fifo_min: Option<u64>,
     pub fifo_max: Option<u64>,
@@ -90,6 +93,7 @@ impl OutputCallback {
             priming_callbacks: AtomicU64::new(0),
             dropped_lookahead: AtomicU64::new(0),
             rendered_frames: AtomicU64::new(0),
+            copied_frames: AtomicU64::new(0),
             fifo_current: AtomicU64::new(0),
             fifo_min: AtomicU64::new(u64::MAX),
             fifo_max: AtomicU64::new(0),
@@ -131,6 +135,7 @@ impl OutputCallback {
             priming_callbacks: self.priming_callbacks.load(Ordering::Acquire),
             dropped_lookahead: self.dropped_lookahead.load(Ordering::Acquire),
             rendered_frames: self.rendered_frames.load(Ordering::Acquire),
+            copied_frames: self.copied_frames.load(Ordering::Acquire),
             fifo_current: observed.then(|| self.fifo_current.load(Ordering::Acquire)),
             fifo_min: observed.then_some(minimum),
             fifo_max: observed.then(|| self.fifo_max.load(Ordering::Acquire)),
@@ -220,6 +225,8 @@ impl OutputCallback {
                 .fetch_add(report.dropped_lookahead as u64, Ordering::Relaxed);
             self.rendered_frames
                 .fetch_add(report.produced as u64, Ordering::Relaxed);
+            self.copied_frames
+                .fetch_add(report.copied as u64, Ordering::Relaxed);
             let fifo = state.processor.fifo_frames() as u64;
             self.fifo_current.store(fifo, Ordering::Relaxed);
             // Render may move the entire FIFO into interpolation history.
