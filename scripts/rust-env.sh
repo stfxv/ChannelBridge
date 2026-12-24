@@ -14,6 +14,8 @@ channelbridge_select_rust() {
         # Without its own Clippy and rustfmt, cargo would run another toolchain's from PATH.
         if [[ -x "$bin/cargo" && -x "$bin/cargo-clippy" && -x "$bin/cargo-fmt" ]]; then
             export PATH="$bin:$PATH"
+            # As rustup does. Without it, rust-objcopy cannot strip a release build.
+            export DYLD_FALLBACK_LIBRARY_PATH="${bin%/bin}/lib:${DYLD_FALLBACK_LIBRARY_PATH:-/usr/local/lib:/usr/lib}"
             return
         fi
     done
