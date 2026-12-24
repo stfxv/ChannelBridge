@@ -101,7 +101,7 @@ fn run(case: Case) -> Outcome {
     let mut capture_late = late();
     let mut output_late = late();
     let mut next_control = start as f64;
-    let mut requests = OffsetRequests::new(0);
+    let mut requests = OffsetRequests::default();
     let mut speed = None;
     let mut last: Option<f32> = None;
     let mut settled = 0;

@@ -250,36 +250,28 @@ impl ClockFollower {
 /// processes. The queue forgives a small error of the speed for a second, but not a large one.
 #[derive(Debug, Default)]
 pub struct OffsetRequests {
-    sent_ppb: i32,
-    sent_tick: u64,
+    /// The offset that the device took last, and when.
+    sent: Option<(i32, u64)>,
 }
 
 impl OffsetRequests {
     const SMALLEST_PPB: u32 = 1_000;
     const URGENT_PPB: u32 = 20_000;
 
-    /// `offset_ppb` is the one that the device's clock has now.
-    #[must_use]
-    pub fn new(offset_ppb: i32) -> Self {
-        Self {
-            sent_ppb: offset_ppb,
-            sent_tick: 0,
-        }
-    }
-
-    /// Whether to send this offset now.
+    /// Whether to send this offset now. The first one always goes out.
     #[must_use]
     pub fn due(&self, wanted_ppb: i32, now_tick: u64, ticks_per_second: u64) -> bool {
-        let change = wanted_ppb.abs_diff(self.sent_ppb);
-        change >= Self::URGENT_PPB
-            || change >= Self::SMALLEST_PPB
-                && now_tick.saturating_sub(self.sent_tick) >= ticks_per_second
+        self.sent.is_none_or(|(sent_ppb, sent_tick)| {
+            let change = wanted_ppb.abs_diff(sent_ppb);
+            change >= Self::URGENT_PPB
+                || change >= Self::SMALLEST_PPB
+                    && now_tick.saturating_sub(sent_tick) >= ticks_per_second
+        })
     }
 
     /// Records that the device took this offset.
     pub fn sent(&mut self, offset_ppb: i32, now_tick: u64) {
-        self.sent_ppb = offset_ppb;
-        self.sent_tick = now_tick;
+        self.sent = Some((offset_ppb, now_tick));
     }
 }
 

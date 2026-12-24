@@ -25,6 +25,8 @@ pub struct CaptureReport {
     pub invalid_clock: bool,
     pub format_changed: bool,
     pub unavailable_channel: bool,
+    /// Every sample of the selected channels is exactly zero.
+    pub silent: bool,
     pub discontinuity: bool,
     pub generation: u64,
     pub speed: f64,
@@ -92,8 +94,10 @@ impl CaptureProcessor {
             return report;
         }
         let selection = routing.selection;
+        report.silent = true;
         for index in 0..channels {
-            if routing.overview || index == selection.left() || index == selection.right() {
+            let selected = index == selection.left() || index == selection.right();
+            if routing.overview || selected {
                 let Some(samples) = channel(index) else {
                     continue;
                 };
@@ -104,6 +108,7 @@ impl CaptureProcessor {
                     .map(|sample| frame::finite(sample).abs().to_bits())
                     .max()
                     .unwrap_or(0);
+                report.silent &= !selected || peak == 0;
                 self.meters.record(index, f32::from_bits(peak), now_tick);
             }
         }

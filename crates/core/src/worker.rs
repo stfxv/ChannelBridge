@@ -7,6 +7,7 @@ use crate::controller::Backend;
 use crate::controller::Controller;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
@@ -15,6 +16,7 @@ use std::sync::mpsc::SyncSender;
 use std::sync::mpsc::TrySendError;
 use std::thread;
 use std::thread::JoinHandle;
+use std::thread::Thread;
 use std::time::Duration;
 use std::time::Instant;
 #[derive(Clone, Debug, PartialEq)]
@@ -27,6 +29,8 @@ pub struct Snapshot {
     /// Completed Configure attempts, including failed saves.
     pub configuration_attempt: u64,
     pub finished: bool,
+    /// False if `audio` and `diagnostics` were left out, because nobody watched.
+    pub watched: bool,
     pub audio: Option<crate::view::AudioView>,
     pub diagnostics: Option<crate::view::AudioDiagnostics>,
     pub retained_io_contexts: u64,
@@ -47,6 +51,7 @@ impl Snapshot {
             command_error: None,
             configuration_attempt: 0,
             finished: false,
+            watched: true,
             audio: None,
             diagnostics: None,
             retained_io_contexts: 0,
@@ -57,6 +62,10 @@ impl Snapshot {
         }
     }
 }
+/// The time between two looks at an open session. Commands and events do not wait for it.
+const TURN: Duration = Duration::from_millis(100);
+const INVENTORY_INTERVAL: Duration = Duration::from_secs(1);
+
 const MANUAL_PENDING: u8 = 1;
 const MANUAL_START: u8 = 2;
 const STOP_FENCE: u8 = 4;
@@ -85,10 +94,31 @@ impl OutputGate {
         self.quit.load(Ordering::Acquire) || self.intent.load(Ordering::Acquire) & STOP_FENCE != 0
     }
 }
+/// Ends the control thread's sleep between two turns.
+#[derive(Clone, Default)]
+struct Wake(Arc<OnceLock<Thread>>);
+impl Wake {
+    /// Call this after the change that the control thread is to see. It looks at everything once
+    /// after it registers itself here, so an earlier change is not lost.
+    fn notify(&self) {
+        if let Some(thread) = self.0.get() {
+            thread.unpark();
+        }
+    }
+}
+type Observer = Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>;
+fn notify(observer: &Observer) {
+    if let Some(observer) = observer.get() {
+        observer();
+    }
+}
 pub struct Worker {
     commands: Arc<Mutex<Option<SyncSender<Command>>>>,
     intent: Arc<AtomicU8>,
     quit: Arc<AtomicBool>,
+    wake: Wake,
+    watched: Arc<AtomicBool>,
+    observer: Observer,
     output_gate: OutputGate,
     system_events: SystemEvents,
     snapshot: Arc<Mutex<Snapshot>>,
@@ -96,8 +126,8 @@ pub struct Worker {
     initial_config: Config,
     thread: Option<JoinHandle<()>>,
 }
-fn seal(commands: &Mutex<Option<SyncSender<Command>>>, quit: &AtomicBool) -> bool {
-    match commands.lock() {
+fn seal(commands: &Mutex<Option<SyncSender<Command>>>, quit: &AtomicBool, wake: &Wake) -> bool {
+    let sealed = match commands.lock() {
         Ok(mut admission) => {
             quit.store(true, Ordering::Release);
             admission.take().is_some()
@@ -106,7 +136,9 @@ fn seal(commands: &Mutex<Option<SyncSender<Command>>>, quit: &AtomicBool) -> boo
             quit.store(true, Ordering::Release);
             false
         }
-    }
+    };
+    wake.notify();
+    sealed
 }
 /// Notification callbacks only publish atomics; they never access UI or HAL.
 /// The latest sleep/wake state wins if notifications arrive before a worker turn.
@@ -115,6 +147,7 @@ fn seal(commands: &Mutex<Option<SyncSender<Command>>>, quit: &AtomicBool) -> boo
 pub struct SystemEvents {
     pending: Arc<AtomicU8>,
     quit: Arc<AtomicBool>,
+    wake: Wake,
 }
 impl SystemEvents {
     pub fn notify(&self, event: SystemEvent) {
@@ -134,6 +167,7 @@ impl SystemEvents {
                 self.pending.fetch_or(4, Ordering::Release);
             }
         }
+        self.wake.notify();
     }
     #[must_use]
     fn take(&self) -> (Option<SystemEvent>, bool) {
@@ -167,6 +201,7 @@ impl Completion {
 /// dropped the backend/session owners. Preserve join's panic result as well.
 struct WorkerExit {
     completion: Arc<AtomicU8>,
+    observer: Observer,
 }
 impl Drop for WorkerExit {
     fn drop(&mut self) {
@@ -176,6 +211,7 @@ impl Drop for WorkerExit {
             Completion::Finished
         };
         self.completion.store(completion as u8, Ordering::Release);
+        notify(&self.observer);
     }
 }
 fn apply_command<B: Backend>(
@@ -315,6 +351,9 @@ impl Worker {
         let commands = Arc::new(Mutex::new(Some(sender)));
         let intent = Arc::new(AtomicU8::new(0));
         let quit = Arc::new(AtomicBool::new(false));
+        let wake = Wake::default();
+        let watched = Arc::new(AtomicBool::new(true));
+        let observer = Observer::default();
         let output_gate = OutputGate {
             intent: Arc::clone(&intent),
             quit: Arc::clone(&quit),
@@ -326,6 +365,7 @@ impl Worker {
         let system_events = SystemEvents {
             pending: Arc::new(AtomicU8::new(0)),
             quit: Arc::clone(&quit),
+            wake: wake.clone(),
         };
         let snapshot = Arc::new(Mutex::new(Snapshot::blank(config.clone())));
         let shared = Arc::clone(&snapshot);
@@ -334,20 +374,28 @@ impl Worker {
         let running_gate = output_gate.clone();
         let lifecycle = system_events.clone();
         let admission = Arc::clone(&commands);
+        let waking = wake.clone();
+        let window_open = Arc::clone(&watched);
+        let changed = Arc::clone(&observer);
         let thread = thread::Builder::new()
             .name("channelbridge-control".into())
             .spawn(move || {
+                let _ = waking.0.set(thread::current());
                 let _exit = WorkerExit {
                     completion: thread_completion,
+                    observer: Arc::clone(&changed),
                 };
-                let publish = |value: Snapshot| match shared.lock() {
-                    Ok(mut snapshot) => *snapshot = value,
-                    Err(_) => exiting.store(true, Ordering::Release),
+                let publish = |value: Snapshot| {
+                    match shared.lock() {
+                        Ok(mut snapshot) => *snapshot = value,
+                        Err(_) => exiting.store(true, Ordering::Release),
+                    }
+                    notify(&changed);
                 };
                 let mut backend = match factory() {
                     Ok(backend) => backend,
                     Err(error) => {
-                        seal(&admission, &exiting);
+                        seal(&admission, &exiting, &waking);
                         let configuration_attempt = receiver
                             .try_iter()
                             .filter(|command| matches!(command, Command::Configure(_)))
@@ -378,10 +426,20 @@ impl Worker {
                 let mut input_presence = InputPresence::default();
                 let mut driver_diagnostics = None;
                 let mut held_command = None;
+                let mut was_watched = false;
+                let mut published = None;
                 'running: loop {
+                    // A signal that came since the last look ends this at once.
+                    let due = next_tick.min(next_inventory);
+                    thread::park_timeout(due.saturating_duration_since(Instant::now()));
                     if exiting.load(Ordering::Acquire) {
                         break;
                     }
+                    let is_watched = window_open.load(Ordering::Acquire);
+                    if is_watched && !was_watched {
+                        next_inventory = Instant::now();
+                    }
+                    was_watched = is_watched;
                     if apply_system_events(
                         &lifecycle,
                         &exiting,
@@ -395,44 +453,25 @@ impl Worker {
                     if exiting.load(Ordering::Acquire) {
                         break;
                     }
-                    match receiver.recv_timeout(Duration::from_millis(20)) {
-                        Ok(command) => {
-                            if exiting.load(Ordering::Acquire) {
-                                held_command = Some(command);
-                                break;
-                            }
-                            apply_queued_command(
-                                &mut controller,
-                                command,
-                                &mut command_error,
-                                &mut configuration_attempt,
-                                &mut input_presence,
-                            );
-                        }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    }
                     // Finite drain budget: UI bursts cannot starve health checks.
-                    for _ in 0..31 {
+                    for _ in 0..32 {
                         if exiting.load(Ordering::Acquire) {
                             break 'running;
                         }
-                        match receiver.try_recv() {
-                            Ok(command) => {
-                                if exiting.load(Ordering::Acquire) {
-                                    held_command = Some(command);
-                                    break 'running;
-                                }
-                                apply_queued_command(
-                                    &mut controller,
-                                    command,
-                                    &mut command_error,
-                                    &mut configuration_attempt,
-                                    &mut input_presence,
-                                );
-                            }
-                            Err(_) => break,
+                        let Ok(command) = receiver.try_recv() else {
+                            break;
+                        };
+                        if exiting.load(Ordering::Acquire) {
+                            held_command = Some(command);
+                            break 'running;
                         }
+                        apply_queued_command(
+                            &mut controller,
+                            command,
+                            &mut command_error,
+                            &mut configuration_attempt,
+                            &mut input_presence,
+                        );
                     }
                     if exiting.load(Ordering::Acquire) {
                         break;
@@ -450,7 +489,12 @@ impl Worker {
                     if exiting.load(Ordering::Acquire) {
                         break;
                     }
-                    if Instant::now() >= next_inventory {
+                    let inventory_due = Instant::now() >= next_inventory;
+                    if inventory_due {
+                        next_inventory = Instant::now() + INVENTORY_INTERVAL;
+                    }
+                    // Without a window, only the arrival or loss of a device matters.
+                    if inventory_due && (is_watched || controller.devices_changed()) {
                         let inventory = controller.devices();
                         if exiting.load(Ordering::Acquire) {
                             break;
@@ -475,6 +519,9 @@ impl Worker {
                         if exiting.load(Ordering::Acquire) {
                             break;
                         }
+                        next_inventory = Instant::now() + INVENTORY_INTERVAL;
+                    }
+                    if inventory_due && is_watched {
                         driver_diagnostics = controller.driver_diagnostics().map(|reading| {
                             crate::view::DriverDiagnostics {
                                 observed_worker_ms: start
@@ -485,7 +532,6 @@ impl Worker {
                                 reading,
                             }
                         });
-                        next_inventory = Instant::now() + Duration::from_secs(1);
                     }
                     if exiting.load(Ordering::Acquire) {
                         break;
@@ -521,10 +567,10 @@ impl Worker {
                     }
                     if Instant::now() >= next_tick {
                         controller.tick(start.elapsed().as_millis().min(u64::MAX as u128) as u64);
-                        next_tick = Instant::now() + Duration::from_millis(100);
+                        next_tick = Instant::now() + TURN;
                     }
                     save_mute(&mut controller, running_gate.muted(), &mut mute_error);
-                    publish(Snapshot {
+                    let current = Snapshot {
                         state: controller.state(),
                         config: controller.config().clone(),
                         wanted_send: controller.wanted_send(),
@@ -532,16 +578,21 @@ impl Worker {
                         command_error: command_error.clone().or_else(|| mute_error.clone()),
                         configuration_attempt,
                         finished: false,
-                        audio: controller.audio_view(),
-                        diagnostics: controller.diagnostics(),
+                        watched: is_watched,
+                        audio: is_watched.then(|| controller.audio_view()).flatten(),
+                        diagnostics: is_watched.then(|| controller.diagnostics()).flatten(),
                         retained_io_contexts: controller.retained_io_contexts(),
                         driver_diagnostics: driver_diagnostics.clone(),
                         control_history: controller.history(),
                         devices: Arc::clone(&devices),
                         device_error: device_error.clone(),
-                    });
+                    };
+                    if published.as_ref() != Some(&current) {
+                        publish(current.clone());
+                        published = Some(current);
+                    }
                 }
-                seal(&admission, &exiting);
+                seal(&admission, &exiting, &waking);
                 // Sealing waits for accepted sends, even if poison retains the sender.
                 let shutdown_error = finish_shutdown(
                     &mut controller,
@@ -568,6 +619,9 @@ impl Worker {
             commands,
             intent,
             quit,
+            wake,
+            watched,
+            observer,
             output_gate,
             system_events,
             snapshot,
@@ -581,7 +635,7 @@ impl Worker {
             return Err("control worker has stopped".into());
         }
         if matches!(command, Command::Quit) {
-            return if seal(&self.commands, &self.quit) {
+            return if seal(&self.commands, &self.quit, &self.wake) {
                 Ok(())
             } else {
                 Err("control worker has stopped".into())
@@ -591,6 +645,7 @@ impl Worker {
             Ok(admission) => admission,
             Err(_) => {
                 self.quit.store(true, Ordering::Release);
+                self.wake.notify();
                 return Err("control worker command admission is unavailable".into());
             }
         };
@@ -598,7 +653,7 @@ impl Worker {
             return Err("control worker has stopped".into());
         }
         let sender = admission.as_ref().ok_or("control worker has stopped")?;
-        match command {
+        let sent = match command {
             Command::System(event) => {
                 self.system_events.notify(event);
                 Ok(())
@@ -617,7 +672,9 @@ impl Worker {
                 TrySendError::Full(_) => "control command queue is full".into(),
                 TrySendError::Disconnected(_) => "control worker has stopped".into(),
             }),
-        }
+        };
+        self.wake.notify();
+        sent
     }
     /// Mutes or unmutes the output at once. The control thread saves the mute later.
     pub fn set_muted(&self, muted: bool) {
@@ -625,6 +682,23 @@ impl Worker {
         let _admission = self.commands.lock();
         if !self.quit.load(Ordering::Acquire) {
             self.output_gate.set_muted(muted);
+            self.wake.notify();
+        }
+    }
+    /// Whether someone looks at the levels, the diagnostics and the device list. While nobody
+    /// does, snapshots leave out the first two, and the list changes only with the devices.
+    /// A new worker is watched.
+    pub fn set_watched(&self, watched: bool) {
+        if self.watched.swap(watched, Ordering::AcqRel) != watched {
+            self.wake.notify();
+        }
+    }
+    /// Calls `observer` on the control thread after each change of the snapshot. It must return
+    /// quickly. Only the first observer counts.
+    pub fn observe(&self, observer: impl Fn() + Send + Sync + 'static) {
+        if self.observer.set(Box::new(observer)).is_ok() {
+            // The snapshot may have changed before.
+            notify(&self.observer);
         }
     }
     #[must_use]
@@ -651,6 +725,7 @@ impl Worker {
             }
             Err(_) => {
                 self.quit.store(true, Ordering::Release);
+                self.wake.notify();
                 Snapshot {
                     state: CaptureState::Blocked,
                     error: Some("control worker snapshot is unavailable".into()),
@@ -664,7 +739,7 @@ impl Worker {
     }
     /// Signal without blocking AppKit. Poll snapshot.finished before joining.
     pub fn request_shutdown(&self) {
-        seal(&self.commands, &self.quit);
+        seal(&self.commands, &self.quit, &self.wake);
     }
     pub fn join(mut self) -> thread::Result<()> {
         self.request_shutdown();
@@ -678,7 +753,7 @@ impl Drop for Worker {
     fn drop(&mut self) {
         // The worker still owns sessions while closing. Detaching its handle is
         // preferable to blocking the UI on an unresponsive device teardown.
-        seal(&self.commands, &self.quit);
+        seal(&self.commands, &self.quit, &self.wake);
     }
 }
 
@@ -1570,5 +1645,120 @@ mod tests {
         }
         assert_eq!(worker.snapshot().state, CaptureState::Blocked);
         assert!(worker.join().is_err());
+    }
+
+    /// Counts what the worker asks for. The device list changes when the test says so.
+    #[derive(Default)]
+    struct Calls {
+        inventories: AtomicUsize,
+        turns: AtomicUsize,
+        devices_changed: AtomicBool,
+    }
+    struct CountingBackend(Arc<Calls>, mpsc::Sender<bool>);
+    impl Backend for CountingBackend {
+        type Pending = ();
+        type Session = ();
+        fn devices_changed(&mut self) -> bool {
+            self.0.devices_changed.swap(false, Ordering::AcqRel)
+        }
+        fn devices(&mut self) -> Result<crate::view::DeviceInventory, String> {
+            self.0.inventories.fetch_add(1, Ordering::AcqRel);
+            Ok(crate::view::DeviceInventory::default())
+        }
+        fn diagnostics(&self, _: &()) -> Option<crate::view::AudioDiagnostics> {
+            // A running stream counts on, so every turn has another value.
+            Some(crate::view::AudioDiagnostics {
+                capture_callbacks: self.0.turns.load(Ordering::Acquire) as u64,
+                ..Default::default()
+            })
+        }
+        fn save(&mut self, config: &Config) -> Result<(), String> {
+            self.1.send(config.muted).map_err(|error| error.to_string())
+        }
+        fn negotiate(&mut self, _: &Config) -> Result<(), String> {
+            Ok(())
+        }
+        fn ready(&mut self, _: &()) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn open(&mut self, _: &Config) -> Result<(), String> {
+            Ok(())
+        }
+        fn healthy(&mut self, _: &(), _: &Config) -> Result<bool, String> {
+            self.0.turns.fetch_add(1, Ordering::AcqRel);
+            Ok(true)
+        }
+        fn route(&mut self, _: &(), _: &Config, _: bool, _: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn close(&mut self, _: ()) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_worker_that_nobody_watches_still_looks_after_the_session_and_reports_only_changes() {
+        let calls = Arc::new(Calls::default());
+        let (saves, saved) = mpsc::channel();
+        let backend = CountingBackend(Arc::clone(&calls), saves);
+        let config = Config {
+            device_uid: "source".into(),
+            ..Config::default()
+        };
+        let worker = Worker::spawn(config, move || Ok(backend)).expect("fixture worker");
+        let (changed, changes) = mpsc::channel();
+        worker.observe(move || {
+            let _ = changed.send(());
+        });
+        // Waits for a notification each time, so a missing one fails the test.
+        let wait = |reached: &dyn Fn(&Snapshot) -> bool| {
+            while !reached(&worker.snapshot()) {
+                changes
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("the worker reports each change");
+            }
+        };
+        worker
+            .send(Command::PermissionChanged(true))
+            .expect("the queue has room");
+        worker.send(Command::Start).expect("start skips the queue");
+        wait(&|snapshot| snapshot.state == CaptureState::Sending && snapshot.diagnostics.is_some());
+
+        worker.set_watched(false);
+        wait(&|snapshot| !snapshot.watched && snapshot.diagnostics.is_none());
+        while changes.try_recv().is_ok() {}
+        let turns = calls.turns.load(Ordering::Acquire);
+        let inventories = calls.inventories.load(Ordering::Acquire);
+        thread::sleep(INVENTORY_INTERVAL + 3 * TURN);
+        // A loaded machine makes fewer turns, never more.
+        let turned = calls.turns.load(Ordering::Acquire) - turns;
+        assert!((2..=15).contains(&turned), "{turned} turns");
+        assert_eq!(calls.inventories.load(Ordering::Acquire), inventories);
+        assert!(changes.try_recv().is_err(), "nothing changed");
+
+        calls.devices_changed.store(true, Ordering::Release);
+        let deadline = Instant::now() + 3 * INVENTORY_INTERVAL;
+        while calls.inventories.load(Ordering::Acquire) == inventories {
+            assert!(Instant::now() < deadline, "a new device is listed");
+            thread::sleep(Duration::from_millis(1));
+        }
+        worker.set_watched(true);
+        wait(&|snapshot| snapshot.watched && snapshot.diagnostics.is_some());
+
+        // A signal ends the sleep between two turns. A loaded machine can delay some of them.
+        let fastest = (0..20)
+            .map(|_| {
+                let clicked = Instant::now();
+                worker.set_muted(!worker.snapshot().config.muted);
+                saved
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("each mute is saved");
+                clicked.elapsed()
+            })
+            .min();
+        assert!(fastest < Some(TURN / 4), "{fastest:?}");
+        worker.request_shutdown();
+        wait(&|snapshot| snapshot.finished);
+        worker.join().expect("fixture worker shutdown");
     }
 }

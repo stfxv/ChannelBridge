@@ -1,4 +1,6 @@
 //! Bounded property reads on the control thread, outside audio callbacks.
+use channelbridge_contract::CLOCK_SELECTOR;
+use channelbridge_contract::ClockOffset;
 use channelbridge_hal_abi as hal_abi;
 use channelbridge_hal_abi::ObjectId;
 use channelbridge_hal_abi::PropertyAddress;
@@ -131,9 +133,18 @@ unsafe extern "C" {
         size: *mut u32,
         output: *mut c_void,
     ) -> i32;
+    fn AudioObjectSetPropertyData(
+        object: ObjectId,
+        address: *const PropertyAddress,
+        qualifier_size: u32,
+        qualifier: *const c_void,
+        size: u32,
+        data: *const c_void,
+    ) -> i32;
 }
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
+    fn CFDataCreate(allocator: *const c_void, bytes: *const u8, length: isize) -> *const c_void;
     fn CFDataGetTypeID() -> usize;
     fn CFDataGetLength(object: *const c_void) -> isize;
     fn CFDataGetBytePtr(object: *const c_void) -> *const u8;
@@ -148,6 +159,83 @@ unsafe extern "C" {
         capacity: isize,
         encoding: u32,
     ) -> u8;
+}
+
+/// A CoreFoundation object that this process has to release.
+struct OwnedCf(*const c_void);
+impl Drop for OwnedCf {
+    fn drop(&mut self) {
+        // SAFETY: Every constructor stores a live object with one reference of its own.
+        unsafe { CFRelease(self.0) };
+    }
+}
+
+/// Reads a property into `output` and returns its size in bytes. Unlike `property`, this asks HAL
+/// only once, so a value that does not fit is cut off.
+pub(crate) fn read(
+    object: ObjectId,
+    selector: u32,
+    scope: u32,
+    output: &mut [u64],
+) -> Result<usize, Error> {
+    let address = PropertyAddress {
+        selector,
+        scope,
+        element: 0,
+    };
+    let mut size = size_of_val(output) as u32;
+    // SAFETY: The address and the size are initialized, and output is writable for size bytes.
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            object,
+            &address,
+            0,
+            std::ptr::null(),
+            &mut size,
+            output.as_mut_ptr().cast(),
+        )
+    };
+    match status {
+        0 if size as usize <= size_of_val(output) => Ok(size as usize),
+        0 => Err(Error::MalformedProperty),
+        status => Err(Error::Hal(status)),
+    }
+}
+
+/// The present speed of the virtual device's clock. Drivers that cannot change it lack the
+/// property.
+pub(crate) fn clock_offset(device: ObjectId) -> Result<ClockOffset, Error> {
+    ClockOffset::decode(&data(device, CLOCK_SELECTOR, 64)?).ok_or(Error::MalformedProperty)
+}
+
+pub(crate) fn set_clock_offset(device: ObjectId, offset: ClockOffset) -> Result<(), Error> {
+    let bytes = offset.encode();
+    // SAFETY: The bytes are readable for the length, and CoreFoundation copies them.
+    let value = unsafe { CFDataCreate(std::ptr::null(), bytes.as_ptr(), bytes.len() as isize) };
+    if value.is_null() {
+        return Err(Error::MalformedProperty);
+    }
+    let value = OwnedCf(value);
+    let address = PropertyAddress {
+        selector: CLOCK_SELECTOR,
+        scope: GLOBAL,
+        element: 0,
+    };
+    // SAFETY: The data is one live CFData reference, which HAL borrows for this call.
+    let status = unsafe {
+        AudioObjectSetPropertyData(
+            device,
+            &address,
+            0,
+            std::ptr::null(),
+            size_of::<*const c_void>() as u32,
+            (&raw const value.0).cast(),
+        )
+    };
+    match status {
+        0 => Ok(()),
+        status => Err(Error::Hal(status)),
+    }
 }
 
 /// The word allocation guarantees 8-byte alignment for HAL's typed writes.
@@ -218,13 +306,6 @@ pub(crate) fn text(object: ObjectId, selector: u32) -> Result<String, Error> {
     let pointer = usize::from_ne_bytes(pointer_bytes) as *const c_void;
     if pointer.is_null() {
         return Err(Error::InvalidString);
-    }
-    struct OwnedCf(*const c_void);
-    impl Drop for OwnedCf {
-        fn drop(&mut self) {
-            // SAFETY: HAL's CF-valued getter transfers one reference to the client.
-            unsafe { CFRelease(self.0) };
-        }
     }
     let owned = OwnedCf(pointer);
     // SAFETY: successful CF property getter returns a live CF object.
@@ -317,13 +398,6 @@ pub(crate) fn data(object: ObjectId, selector: u32, maximum: usize) -> Result<Ve
     let pointer = usize::from_ne_bytes(pointer_bytes) as *const c_void;
     if pointer.is_null() {
         return Err(Error::MalformedProperty);
-    }
-    struct OwnedCf(*const c_void);
-    impl Drop for OwnedCf {
-        fn drop(&mut self) {
-            // SAFETY: successful HAL CF getter transfers one retained reference.
-            unsafe { CFRelease(self.0) };
-        }
     }
     let owned = OwnedCf(pointer);
     // SAFETY: HAL returned a live owned CF object; check type before CFData access.

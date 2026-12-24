@@ -1,17 +1,21 @@
 //! Read-only control-path diagnostic access. Never opens a device or clears totals.
 use crate::devices;
-use channelbridge_contract::{DIAGNOSTICS_SELECTOR, DriverCounters};
+use channelbridge_contract::{DIAGNOSTICS_SELECTOR, DRIVER_IDENTITY_SELECTOR, DriverCounters};
+use channelbridge_hal_abi::ObjectId;
 use std::error::Error;
 
 pub fn read_target_driver() -> Result<DriverCounters, Box<dyn Error>> {
-    Ok(DriverCounters::decode(&read_property(
-        DIAGNOSTICS_SELECTOR,
-    )?)?)
+    read_driver(target_device()?)
 }
 pub fn read_target_driver_identity() -> Result<String, Box<dyn Error>> {
-    decode_identity(&read_property(
-        channelbridge_contract::DRIVER_IDENTITY_SELECTOR,
-    )?)
+    read_driver_identity(target_device()?)
+}
+pub(crate) fn read_driver(device: ObjectId) -> Result<DriverCounters, Box<dyn Error>> {
+    let bytes = devices::data(device, DIAGNOSTICS_SELECTOR, 48)?;
+    Ok(DriverCounters::decode(&bytes)?)
+}
+pub(crate) fn read_driver_identity(device: ObjectId) -> Result<String, Box<dyn Error>> {
+    decode_identity(devices::text(device, DRIVER_IDENTITY_SELECTOR)?.as_bytes())
 }
 fn decode_identity(bytes: &[u8]) -> Result<String, Box<dyn Error>> {
     if bytes.is_empty()
@@ -22,14 +26,10 @@ fn decode_identity(bytes: &[u8]) -> Result<String, Box<dyn Error>> {
     }
     Ok(std::str::from_utf8(bytes)?.to_owned())
 }
-fn read_property(selector: u32) -> Result<Vec<u8>, Box<dyn Error>> {
+fn target_device() -> Result<ObjectId, Box<dyn Error>> {
     let inventory = devices::list()?;
     let device = devices::find(&inventory, channelbridge_contract::DEPLOYMENT.device_uid)?;
-    if selector == DIAGNOSTICS_SELECTOR {
-        Ok(devices::data(device.id, selector, 48)?)
-    } else {
-        Ok(devices::text(device.id, selector)?.into_bytes())
-    }
+    Ok(device.id)
 }
 #[cfg(test)]
 mod tests {

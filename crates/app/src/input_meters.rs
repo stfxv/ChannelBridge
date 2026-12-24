@@ -1,4 +1,5 @@
 //! Read-only input meters: dry input levels do not depend on sending or mute.
+use crate::controls::show_text;
 use channelbridge_core::Config;
 use channelbridge_core::Mode;
 use channelbridge_core::view::AudioView;
@@ -28,12 +29,14 @@ impl InputMeters {
         }
     }
     pub fn update(&self, config: &Config, audio: Option<&AudioView>) {
-        self.left
-            .setStringValue(&NSString::from_str(&channel_text(config.left, audio)));
-        self.right
-            .setHidden(config.mode == Mode::Mono || config.left == config.right);
-        self.right
-            .setStringValue(&NSString::from_str(&channel_text(config.right, audio)));
+        show_text(&self.left, &channel_text(config.left, audio));
+        let hidden = config.mode == Mode::Mono || config.left == config.right;
+        if self.right.isHidden() != hidden {
+            self.right.setHidden(hidden);
+        }
+        if !hidden {
+            show_text(&self.right, &channel_text(config.right, audio));
+        }
         let format = audio.map_or_else(
             || "仮想マイク: 未接続".into(),
             |audio| {
@@ -44,8 +47,7 @@ impl InputMeters {
                 )
             },
         );
-        self.virtual_format
-            .setStringValue(&NSString::from_str(&format));
+        show_text(&self.virtual_format, &format);
     }
     pub fn smoke(&self) {
         let config = Config {

@@ -46,7 +46,7 @@ pub struct OutputCallback {
 // SAFETY: State is Send and accessed only under the single-attempt exclusive
 // gate. Control code cannot obtain a reference to State; other fields are atomic.
 unsafe impl Sync for OutputCallback {}
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct OutputStats {
     pub callbacks: u64,
     /// Completed native buffer processing, including intentional preview silence.

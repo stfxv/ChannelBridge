@@ -391,9 +391,12 @@ pub(super) fn device_save(main: MainThreadMarker) {
     let destination = directory.join("settings.json");
     // A directory at the destination deliberately makes the commit fail.
     std::fs::create_dir_all(&destination).expect("fixture directory");
-    let worker =
-        channelbridge_macos::native_backend::spawn_worker(destination.clone(), Config::default())
-            .expect("fixture worker");
+    let worker = channelbridge_macos::native_backend::spawn_worker(
+        destination.clone(),
+        Config::default(),
+        Default::default(),
+    )
+    .expect("fixture worker");
     let screen = Screen::new(main, None);
     screen.meters.smoke();
     screen.routing.smoke();

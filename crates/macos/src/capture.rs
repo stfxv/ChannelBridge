@@ -11,6 +11,7 @@ use std::cell::UnsafeCell;
 use std::panic;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
@@ -29,12 +30,13 @@ pub struct CaptureCallback {
     invalid_clock: AtomicU64,
     discontinuities: AtomicU64,
     unavailable_channel: AtomicU64,
+    silent: AtomicBool,
 }
 // SAFETY: CaptureProcessor is Send. The only access to its UnsafeCell requires
 // the exclusive atomic gate. All other shared fields are immutable or atomic.
 unsafe impl Sync for CaptureCallback {}
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct CaptureStats {
     pub callbacks: u64,
     /// Valid clocked input, including preview and silence. Local watchdog data.
@@ -45,6 +47,8 @@ pub struct CaptureStats {
     pub invalid_clock: u64,
     pub discontinuities: u64,
     pub unavailable_channel: u64,
+    /// The selected channels of the last packet had only zeros.
+    pub silent: bool,
     pub clock_generation: Option<u64>,
     pub source_speed: Option<f64>,
     pub failed: bool,
@@ -65,6 +69,7 @@ impl CaptureCallback {
             invalid_clock: AtomicU64::new(0),
             discontinuities: AtomicU64::new(0),
             unavailable_channel: AtomicU64::new(0),
+            silent: AtomicBool::new(false),
         }
     }
     #[must_use]
@@ -83,6 +88,7 @@ impl CaptureCallback {
             invalid_clock: self.invalid_clock.load(Ordering::Acquire),
             discontinuities: self.discontinuities.load(Ordering::Acquire),
             unavailable_channel: self.unavailable_channel.load(Ordering::Acquire),
+            silent: self.silent.load(Ordering::Relaxed),
             clock_generation: clock.map(|(generation, _)| generation),
             source_speed: clock.and_then(|(_, speed)| speed),
             failed: self.gate.failed(),
@@ -147,6 +153,7 @@ impl CaptureCallback {
                 timestamp,
                 |channel| buffers.channel(channel),
             );
+            self.silent.store(report.silent, Ordering::Relaxed);
             self.source_clock.publish(
                 report.generation,
                 (!report.invalid_clock && !report.format_changed).then_some(report.speed),

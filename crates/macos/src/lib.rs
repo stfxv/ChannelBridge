@@ -32,6 +32,9 @@ pub mod source_clock;
 pub mod session;
 
 #[cfg(target_os = "macos")]
+pub mod session_monitor;
+
+#[cfg(target_os = "macos")]
 pub mod rate_follow;
 
 #[cfg(target_os = "macos")]

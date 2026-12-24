@@ -1,5 +1,8 @@
 //! Main-thread screen state and transactional control bindings.
 use super::export::Export;
+use crate::controls::enable;
+use crate::controls::show_text;
+use crate::controls::show_title;
 use crate::input_meters::InputMeters;
 use crate::overview::Overview;
 use crate::routing_controls::RoutingControls;
@@ -13,8 +16,10 @@ use channelbridge_macos::permission::Permission;
 use objc2::MainThreadMarker;
 use objc2::MainThreadOnly;
 use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
 use objc2_app_kit::{
-    NSBackingStoreType, NSButton, NSPopUpButton, NSTextField, NSWindow, NSWindowStyleMask,
+    NSBackingStoreType, NSButton, NSPopUpButton, NSTextField, NSWindow, NSWindowDelegate,
+    NSWindowOcclusionState, NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, ns_string};
 use std::cell::Cell;
@@ -44,6 +49,14 @@ pub(super) struct Screen {
     pub(super) pending_attempt: Cell<Option<u64>>,
     pub(super) action_error: RefCell<Option<String>>,
     pub(super) menu_open: Cell<bool>,
+}
+/// False for a window that is closed, minimized or covered, and while the display sleeps.
+#[must_use]
+fn on_screen(window: &NSWindow) -> bool {
+    window.isVisible()
+        && window
+            .occlusionState()
+            .contains(NSWindowOcclusionState::Visible)
 }
 impl Screen {
     pub(super) fn new(main: MainThreadMarker, settings_error: Option<String>) -> Self {
@@ -189,8 +202,11 @@ impl Screen {
     }
     pub(super) fn update(&self, snapshot: &Snapshot) {
         self.export.poll();
-        self.meters
-            .update(&snapshot.config, snapshot.audio.as_ref());
+        // Without this, the first look at a window that was covered would show missing levels.
+        if snapshot.watched {
+            self.meters
+                .update(&snapshot.config, snapshot.audio.as_ref());
+        }
         if self
             .pending_attempt
             .get()
@@ -198,7 +214,8 @@ impl Screen {
         {
             self.pending_attempt.set(None);
         }
-        self.devices.setEnabled(
+        enable(
+            &self.devices,
             self.settings_error.is_none()
                 && self.pending_attempt.get().is_none()
                 && !snapshot.finished,
@@ -214,7 +231,7 @@ impl Screen {
             .devices
             .iter()
             .position(|device| device.uid == snapshot.config.device_uid);
-        let permission = channelbridge_macos::permission::status();
+        let permission = self.permission.watch().current();
         let pending = self.permission.pending();
         let permission_title = match permission {
             Permission::NotDetermined if pending => "許可待ち",
@@ -224,10 +241,14 @@ impl Screen {
             Permission::Restricted => "マイク利用制限",
             Permission::Unavailable => "権限確認不可",
         };
-        self.permission_button
-            .setTitle(&NSString::from_str(permission_title));
-        self.permission_button
-            .setEnabled(permission == Permission::NotDetermined && !pending && !snapshot.finished);
+        show_title(
+            &self.permission_button,
+            &NSString::from_str(permission_title),
+        );
+        enable(
+            &self.permission_button,
+            permission == Permission::NotDetermined && !pending && !snapshot.finished,
+        );
         let valid = selected.is_some_and(|index| {
             snapshot
                 .config
@@ -235,33 +256,45 @@ impl Screen {
                 .is_ok()
         });
         let (title, action) = crate::status_menu::send_action(snapshot.wanted_send);
-        self.send_button.setTitle(title);
-        // SAFETY: both selectors are implemented by the retained application delegate.
-        unsafe {
-            self.send_button.setAction(Some(action));
+        show_title(&self.send_button, title);
+        if self.send_button.action() != Some(action) {
+            // SAFETY: both selectors are implemented by the retained application delegate.
+            unsafe {
+                self.send_button.setAction(Some(action));
+            }
         }
-        self.send_button.setEnabled(
+        enable(
+            &self.send_button,
             !snapshot.finished
                 && (snapshot.wanted_send
                     || (valid && permission.allowed() && self.devices.isEnabled())),
         );
-        self.mute_button.setTitle(if snapshot.config.muted {
+        let mute_title = if snapshot.config.muted {
             ns_string!("ミュート解除")
         } else {
             ns_string!("ミュート")
-        });
+        };
+        show_title(&self.mute_button, mute_title);
         // Stays enabled during a save, because a mute must not wait for one.
-        self.mute_button.setEnabled(
+        enable(
+            &self.mute_button,
             self.settings_error.is_none()
                 && !snapshot.finished
                 && !snapshot.config.device_uid.is_empty(),
         );
-        self.auto_send_button
-            .setState(isize::from(snapshot.config.auto_send_on_resume));
-        self.auto_send_button
-            .setEnabled(self.devices.isEnabled() && !snapshot.config.device_uid.is_empty());
-        self.overview_button
-            .setEnabled(selected.is_some() && !snapshot.finished);
+        // A click has changed the state already, so this also takes back a failed edit.
+        let auto_send = isize::from(snapshot.config.auto_send_on_resume);
+        if self.auto_send_button.state() != auto_send {
+            self.auto_send_button.setState(auto_send);
+        }
+        enable(
+            &self.auto_send_button,
+            self.devices.isEnabled() && !snapshot.config.device_uid.is_empty(),
+        );
+        enable(
+            &self.overview_button,
+            selected.is_some() && !snapshot.finished,
+        );
         self.routing.update(
             &snapshot.config,
             selected.map_or(0, |index| snapshot.devices[index].channels),
@@ -333,7 +366,7 @@ impl Screen {
                 )
             })
             .unwrap_or_else(|| "—".into());
-        self.format.setStringValue(&NSString::from_str(&format));
+        show_text(&self.format, &format);
         let terminal_error = if snapshot.finished {
             snapshot
                 .error
@@ -370,33 +403,52 @@ impl Screen {
                 state => crate::status_menu::state_text(state),
             }
         };
-        self.status.setStringValue(&NSString::from_str(status));
-        self.inventory_warning
-            .setStringValue(if snapshot.device_error.is_some() {
-                ns_string!("入力機器の一覧を確認できません")
-            } else {
-                ns_string!("")
-            });
+        show_text(&self.status, status);
+        let warning = if snapshot.device_error.is_some() {
+            "入力機器の一覧を確認できません"
+        } else {
+            ""
+        };
+        show_text(&self.inventory_warning, warning);
     }
-    pub(super) fn show_overview(&self) {
+    /// `delegate` hears when the window is covered or shown again.
+    pub(super) fn show_overview(&self, delegate: &ProtocolObject<dyn NSWindowDelegate>) {
         let main = MainThreadMarker::new().expect("overview on main thread");
-        let mut overview = self.overview.borrow_mut();
-        let overview = overview.get_or_insert_with(|| Overview::new(main));
-        overview.window.center();
-        overview.window.makeKeyAndOrderFront(None);
+        // AppKit can call the delegate from here, and the delegate reads this cell.
+        let window = self
+            .overview
+            .borrow_mut()
+            .get_or_insert_with(|| {
+                let overview = Overview::new(main);
+                overview.window.setDelegate(Some(delegate));
+                overview
+            })
+            .window
+            .clone();
+        window.center();
+        window.makeKeyAndOrderFront(None);
+    }
+    /// Whether the user can see the levels in one of the windows.
+    #[must_use]
+    pub(super) fn seen(&self) -> bool {
+        let overview = self.overview.borrow();
+        on_screen(&self.window)
+            || overview
+                .as_ref()
+                .is_some_and(|overview| on_screen(&overview.window))
     }
     pub(super) fn sync_overview(&self, worker: &Worker, snapshot: &Snapshot) {
         let overview = self.overview.borrow();
         let visible = overview
             .as_ref()
-            .is_some_and(|overview| overview.window.isVisible());
+            .is_some_and(|overview| on_screen(&overview.window));
         if !snapshot.finished
             && visible != self.overview_sent.get()
             && worker.send(Command::Overview(visible)).is_ok()
         {
             self.overview_sent.set(visible);
         }
-        if let Some(overview) = overview.as_ref().filter(|_| visible) {
+        if let Some(overview) = overview.as_ref().filter(|_| visible && snapshot.watched) {
             overview.update(
                 MainThreadMarker::new().expect("overview refresh on main thread"),
                 snapshot,
@@ -404,7 +456,7 @@ impl Screen {
         }
     }
     pub(super) fn sync_permission(&self, worker: &Worker) {
-        let current = channelbridge_macos::permission::status();
+        let current = self.permission.watch().current();
         if self.observed_permission.get() != Some(current)
             && worker
                 .send(Command::PermissionChanged(current.allowed()))

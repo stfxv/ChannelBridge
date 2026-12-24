@@ -6,7 +6,7 @@ use objc2::rc::Retained;
 use objc2_app_kit::{
     NSBackingStoreType, NSScrollView, NSTextField, NSView, NSWindow, NSWindowStyleMask,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, ns_string};
+use objc2_foundation::{NSPoint, NSRect, NSSize, ns_string};
 use std::cell::RefCell;
 
 pub struct Overview {
@@ -82,10 +82,8 @@ impl Overview {
         }
         let indexed_rows = rows.iter().enumerate();
         for (index, row) in indexed_rows {
-            row.setStringValue(&NSString::from_str(&crate::input_meters::channel_text(
-                index as u32 + 1,
-                snapshot.audio.as_ref(),
-            )));
+            let text = crate::input_meters::channel_text(index as u32 + 1, snapshot.audio.as_ref());
+            crate::controls::show_text(row, &text);
         }
     }
     pub fn smoke(&self, main: MainThreadMarker, snapshot: &Snapshot) {

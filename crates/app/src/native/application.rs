@@ -1,5 +1,7 @@
-//! Main-thread application lifecycle, selectors and timer ownership.
+//! Main-thread application lifecycle and selectors. Each change of the worker's snapshot leads to
+//! one refresh. A slow timer looks after what sends no signal.
 use super::power_observer;
+use super::refresh::Refresh;
 use super::screen::Screen;
 use super::smoke;
 use objc2::DefinedClass;
@@ -12,13 +14,14 @@ use objc2::runtime::ProtocolObject;
 use objc2::sel;
 use objc2_app_kit::{
     NSAlert, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSApplicationTerminateReply, NSButton, NSMenu, NSMenuDelegate, NSPopUpButton,
+    NSApplicationTerminateReply, NSButton, NSMenu, NSMenuDelegate, NSPopUpButton, NSWindowDelegate,
 };
 use objc2_foundation::{
-    NSDate, NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer,
-    ns_string,
+    NSDate, NSNotification, NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes, NSString,
+    NSTimer, ns_string,
 };
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -33,6 +36,7 @@ pub(super) struct DelegateState {
     pub(super) runtime: std::cell::RefCell<Option<Runtime>>,
     shutting_down: std::cell::Cell<bool>,
     ticks: std::cell::Cell<u64>,
+    refresh: Refresh,
 }
 define_class!(
     #[unsafe(super(NSObject))]
@@ -51,7 +55,15 @@ define_class!(
         #[unsafe(method(menuDidClose:))]
         fn menu_did_close(&self, _menu: &NSMenu) {
             if let Some(runtime) = self.ivars().runtime.borrow().as_ref() { runtime.screen.menu_open.set(false); }
+            // Shows what the open menu held back, but only after the action of the chosen item.
+            self.ivars().refresh.request();
         }
+    }
+    // SAFETY: the selector and argument type match NSWindowDelegate; MainThreadOnly confines
+    // ivar access.
+    unsafe impl NSWindowDelegate for AppDelegate {
+        #[unsafe(method(windowDidChangeOcclusionState:))]
+        fn occlusion_changed(&self, _notification: &NSNotification) { self.refresh_now(); }
     }
     // SAFETY: selectors and return types match NSApplicationDelegate; callbacks run on the
     // main thread.
@@ -67,6 +79,8 @@ define_class!(
         fn should_terminate(&self, _application: &NSApplication) -> NSApplicationTerminateReply {
             self.ivars().shutting_down.set(true);
             if let Some(runtime) = self.ivars().runtime.borrow().as_ref() { runtime.worker.request_shutdown(); }
+            // A worker that has stopped before sends no signal.
+            self.ivars().refresh.request();
             NSApplicationTerminateReply::TerminateLater
         }
     }
@@ -75,14 +89,17 @@ define_class!(
         fn save_diagnostics(&self, _sender: &NSButton) {
             if let Some(runtime) = self.ivars().runtime.borrow().as_ref() {
                 let main = MainThreadMarker::new().expect("save action on main thread");
-                runtime.screen.export.begin(main, runtime.worker.snapshot());
+                let refresh = self.ivars().refresh.clone();
+                runtime.screen.export.begin(main, runtime.worker.snapshot(), refresh);
             }
+            self.refresh_now();
         }
         #[unsafe(method(showOverview:))]
         fn show_overview(&self, _sender: &NSButton) {
             if let Some(runtime) = self.ivars().runtime.borrow().as_ref() {
-                runtime.screen.show_overview();
+                runtime.screen.show_overview(ProtocolObject::from_ref(self));
             }
+            self.refresh_now();
         }
         #[unsafe(method(showWindow:))]
         fn show_window(&self, _sender: &objc2::runtime::AnyObject) {
@@ -92,72 +109,95 @@ define_class!(
         fn request_microphone(&self, _sender: &NSButton) {
             if let Some(runtime) = self.ivars().runtime.borrow().as_ref() {
                 let main = MainThreadMarker::new().expect("permission action on main thread");
-                *runtime.screen.action_error.borrow_mut() = runtime.screen.permission.request(main).err().map(Into::into);
+                let refresh = self.ivars().refresh.clone();
+                let request = runtime.screen.permission.request(main, move || refresh.request());
+                *runtime.screen.action_error.borrow_mut() = request.err().map(Into::into);
             }
+            self.refresh_now();
         }
         #[unsafe(method(startSend:))]
         fn start_send(&self, _sender: &objc2::runtime::AnyObject) {
             if let Some(runtime) = self.ivars().runtime.borrow().as_ref() { runtime.screen.set_send(&runtime.worker, channelbridge_core::Command::Start); }
+            self.refresh_now();
         }
         #[unsafe(method(stopSend:))]
         fn stop_send(&self, _sender: &objc2::runtime::AnyObject) {
             if let Some(runtime) = self.ivars().runtime.borrow().as_ref() { runtime.screen.set_send(&runtime.worker, channelbridge_core::Command::Stop); }
+            self.refresh_now();
         }
         #[unsafe(method(toggleMute:))]
         fn toggle_mute(&self, _sender: &objc2::runtime::AnyObject) {
             if let Some(runtime) = self.ivars().runtime.borrow().as_ref() {
                 runtime.screen.toggle_mute(&runtime.worker);
             }
+            self.refresh_now();
         }
         #[unsafe(method(toggleAutoSend:))]
         fn toggle_auto_send(&self, _sender: &NSButton) {
             if let Some(runtime) = self.ivars().runtime.borrow().as_ref() {
                 runtime.screen.toggle_auto_send(&runtime.worker);
             }
+            self.refresh_now();
         }
         #[unsafe(method(selectRouting:))]
         fn select_routing(&self, sender: &NSPopUpButton) {
             if let Some(runtime) = self.ivars().runtime.borrow().as_ref() {
                 runtime.screen.select_routing(sender, &runtime.worker);
             }
+            self.refresh_now();
         }
         #[unsafe(method(selectDevice:))]
         fn select_device(&self, _sender: &NSPopUpButton) {
-            let state = self.ivars().runtime.borrow();
-            if let Some(runtime) = state.as_ref() {
+            if let Some(runtime) = self.ivars().runtime.borrow().as_ref() {
                 runtime.screen.select_device(&runtime.worker);
             }
+            self.refresh_now();
         }
         #[unsafe(method(refresh:))]
-        fn refresh(&self, _timer: &NSTimer) {
-            let main = MainThreadMarker::new().expect("UI timer must run on main thread");
-            self.ivars().ticks.set(self.ivars().ticks.get().saturating_add(1));
-            let state = self.ivars().runtime.borrow();
-            if let Some(runtime) = state.as_ref() {
-                let snapshot = runtime.worker.snapshot();
-                if runtime.permission_monitor && !snapshot.finished && self.ivars().ticks.get() % 20 == 1 {
-                    runtime.screen.sync_permission(&runtime.worker);
-                }
-                runtime.screen.update(&snapshot);
-                runtime.screen.sync_overview(&runtime.worker, &snapshot);
-                if let Some(menu) = runtime.menu.as_ref() {
-                    menu.update(main, &snapshot, runtime.screen.send_button.isEnabled(), runtime.screen.mute_button.isEnabled());
-                }
-                if snapshot.finished && !runtime.screen.export.pending() && self.ivars().shutting_down.replace(false) {
-                    drop(state);
-                    if let Some(error) = snapshot.command_error.as_deref() {
-                        let alert = NSAlert::new(main);
-                        alert.setMessageText(ns_string!("終了時に未解決のエラーがあります"));
-                        alert.setInformativeText(&NSString::from_str(error));
-                        alert.runModal();
-                    }
-                    NSApplication::sharedApplication(main).replyToApplicationShouldTerminate(true);
-                }
-            }
-        }
+        fn refresh(&self, _timer: &NSTimer) { self.refresh_now(); }
     }
 );
 impl AppDelegate {
+    /// Brings the windows and the menu up to the worker's latest snapshot.
+    pub(super) fn refresh_now(&self) {
+        let main = MainThreadMarker::new().expect("a refresh runs on the main thread");
+        let ticks = &self.ivars().ticks;
+        ticks.set(ticks.get().saturating_add(1));
+        let state = self.ivars().runtime.borrow();
+        let Some(runtime) = state.as_ref() else {
+            return;
+        };
+        let screen = &runtime.screen;
+        // The worker publishes another snapshot when this changes.
+        runtime.worker.set_watched(screen.seen());
+        let snapshot = runtime.worker.snapshot();
+        if runtime.permission_monitor && !snapshot.finished {
+            screen.sync_permission(&runtime.worker);
+        }
+        screen.update(&snapshot);
+        screen.sync_overview(&runtime.worker, &snapshot);
+        if let Some(menu) = runtime.menu.as_ref() {
+            menu.update(
+                main,
+                &snapshot,
+                screen.send_button.isEnabled(),
+                screen.mute_button.isEnabled(),
+            );
+        }
+        if snapshot.finished
+            && !screen.export.pending()
+            && self.ivars().shutting_down.replace(false)
+        {
+            drop(state);
+            if let Some(error) = snapshot.command_error.as_deref() {
+                let alert = NSAlert::new(main);
+                alert.setMessageText(ns_string!("終了時に未解決のエラーがあります"));
+                alert.setInformativeText(&NSString::from_str(error));
+                alert.runModal();
+            }
+            NSApplication::sharedApplication(main).replyToApplicationShouldTerminate(true);
+        }
+    }
     fn reveal_window(&self) {
         if let Some(runtime) = self.ivars().runtime.borrow().as_ref() {
             runtime.screen.window.makeKeyAndOrderFront(None);
@@ -168,11 +208,15 @@ impl AppDelegate {
         }
     }
     pub(super) fn new(main: MainThreadMarker, runtime: Runtime) -> Retained<Self> {
+        let refresh = Refresh::new(main);
+        let changed = refresh.clone();
+        runtime.worker.observe(move || changed.request());
         let allocated = Self::alloc(main).set_ivars(DelegateState {
             _power: power_observer::PowerObserver::new(runtime.worker.system_events()),
             runtime: std::cell::RefCell::new(Some(runtime)),
             shutting_down: std::cell::Cell::new(false),
             ticks: std::cell::Cell::new(0),
+            refresh,
         });
         // SAFETY: NSObject init after fully initializing Rust-owned ivars.
         unsafe { msg_send![super(allocated), init] }
@@ -245,9 +289,12 @@ pub fn run() {
         crate::settings::Settings::for_home(Path::new(&home))
     };
     let screen = Screen::new(main, settings.error);
-    let worker =
-        channelbridge_macos::native_backend::spawn_worker(settings.destination, settings.config)
-            .expect("control worker");
+    let worker = channelbridge_macos::native_backend::spawn_worker(
+        settings.destination,
+        settings.config,
+        Arc::clone(screen.permission.watch()),
+    )
+    .expect("control worker");
     let delegate = AppDelegate::new(
         main,
         Runtime {
@@ -270,6 +317,9 @@ pub fn run() {
     {
         let state = delegate.ivars().runtime.borrow();
         let screen = &state.as_ref().expect("runtime").screen;
+        screen
+            .window
+            .setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         // SAFETY: retained main-thread delegate implements showOverview:.
         unsafe {
             screen.overview_button.setTarget(Some(&delegate));
@@ -317,17 +367,20 @@ pub fn run() {
         }
     }
     app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    // Looks after the permission, whose change may send no signal.
     // SAFETY: matching Objective-C selector implemented above, main-thread
     // target retained by timer; no userInfo. Only the main run loop owns it.
     let timer = unsafe {
         NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
-            0.05,
+            1.0,
             &delegate,
             sel!(refresh:),
             None,
             true,
         )
     };
+    // Lets the system join this wake-up with others.
+    timer.setTolerance(0.2);
     // SAFETY: NSRunLoopCommonModes is an immutable framework-owned string constant.
     let mode = unsafe { NSRunLoopCommonModes };
     // SAFETY: MainThreadMarker above proves this is the timer owning run loop.

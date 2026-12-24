@@ -10,8 +10,12 @@ pub trait Backend {
     fn retained_io_contexts(&self) -> u64 {
         0
     }
-    fn driver_diagnostics(&self) -> Option<crate::view::DriverReading> {
+    fn driver_diagnostics(&mut self) -> Option<crate::view::DriverReading> {
         None
+    }
+    /// Whether `devices` may return something new. Much cheaper than `devices` itself.
+    fn devices_changed(&mut self) -> bool {
+        true
     }
     fn devices(&mut self) -> Result<crate::view::DeviceInventory, String> {
         Ok(crate::view::DeviceInventory::default())
@@ -136,8 +140,12 @@ impl<B: Backend> Controller<B> {
         self.history = events.into();
     }
     #[must_use]
-    pub fn driver_diagnostics(&self) -> Option<crate::view::DriverReading> {
+    pub fn driver_diagnostics(&mut self) -> Option<crate::view::DriverReading> {
         self.backend.driver_diagnostics()
+    }
+    #[must_use]
+    pub fn devices_changed(&mut self) -> bool {
+        self.backend.devices_changed()
     }
     #[must_use]
     pub fn retained_io_contexts(&self) -> u64 {

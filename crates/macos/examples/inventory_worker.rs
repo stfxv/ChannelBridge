@@ -10,6 +10,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let worker = channelbridge_macos::native_backend::spawn_worker(
         PathBuf::from("work/read-only-settings.json"),
         Config::default(),
+        Default::default(),
     )?;
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
