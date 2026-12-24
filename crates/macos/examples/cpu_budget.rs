@@ -1,6 +1,6 @@
 //! Measures the CPU share of one callback at its real cadence. No device is opened.
 //!
-//! Usage: `cpu_budget <capture|output|driver|wake> <seconds>`. Prints the share of one core in
+//! Usage: `cpu_budget <capture|output|resampled-output|driver|wake> <seconds>`. Prints the share of one core in
 //! percent. The thread has the time-constraint policy of a HAL I/O thread and sleeps between
 //! periods, because a loop without pauses keeps the caches warm and understates the cost.
 #[cfg(target_os = "macos")]
@@ -8,10 +8,11 @@ mod budget {
     use channelbridge_audio::capture_processor::CaptureProcessor;
     use channelbridge_audio::fifo;
     use channelbridge_audio::meters;
-    use channelbridge_audio::output_processor::OutputProcessor;
+    use channelbridge_audio::output_processor::{OutputProcessor, OutputTime, SteerableClock};
     use channelbridge_audio::routing::AtomicRouting;
     use channelbridge_audio::routing::Mode;
     use channelbridge_audio::routing::Selection;
+    use channelbridge_contract::ZERO_TIMESTAMP_PERIOD;
     use channelbridge_driver as _;
     use channelbridge_hal_abi as hal_abi;
     use channelbridge_hal_abi::AudioBuffer;
@@ -128,7 +129,7 @@ mod budget {
         output: OutputCallback,
     }
 
-    fn session() -> Result<Session, Box<dyn Error>> {
+    fn session(steers: bool) -> Result<Session, Box<dyn Error>> {
         let selection = Selection::new(1, 2, Mode::Stereo).ok_or("invalid selection")?;
         let routing = Arc::new(AtomicRouting::new(selection));
         let (writer, _) = meters::meter_bank(CHANNELS, TICKS_PER_SECOND as u64)
@@ -155,8 +156,16 @@ mod budget {
         )
         .ok_or("cannot prepare capture")?;
         let capture = CaptureCallback::new(layout, processor);
-        let processor =
+        let clock = SteerableClock {
+            ticks_per_second: TICKS_PER_SECOND as u64,
+            period_frames: ZERO_TIMESTAMP_PERIOD,
+            offset_ppb: 0,
+        };
+        let mut processor =
             OutputProcessor::new(consumer, RATE, RATE, 768).ok_or("cannot prepare output")?;
+        if steers {
+            processor = processor.steering(RATE, clock).ok_or("cannot steer")?;
+        }
         let output = OutputCallback::new(processor, Arc::clone(&routing))
             .ok_or("cannot allocate output storage")?
             .with_source_clock(capture.source_clock());
@@ -170,14 +179,17 @@ mod budget {
 
     /// Runs both callbacks, and counts only the one asked for: the other runs on a second thread.
     fn callback(part: &str, seconds: f64) -> Result<f64, Box<dyn Error>> {
-        let Session { capture, output } = session()?;
-        let stop = std::sync::atomic::AtomicBool::new(false);
+        let Session { capture, output } = session(part != "resampled-output")?;
         let capture_side = |seconds: f64| {
-            let mut samples = vec![0.0_f32; FRAMES * CHANNELS];
+            // The HAL writes each packet to memory before the callback, so its cost is not counted
+            // here. Many packets keep them out of the nearest cache, as after a transfer.
+            let mut packets = vec![vec![0.0_f32; FRAMES * CHANNELS]; 32];
+            for (at, sample) in packets.iter_mut().flatten().enumerate() {
+                *sample = (at as f32 * 0.013).sin() * 0.5;
+            }
             paced(seconds, 1, |index, due| {
-                for (at, sample) in samples.iter_mut().step_by(CHANNELS).enumerate() {
-                    *sample = ((index as usize * FRAMES + at) as f32 * 0.013).sin() * 0.5;
-                }
+                let packet = index as usize % packets.len();
+                let samples = &mut packets[packet];
                 let input = AudioBufferList {
                     count: 1,
                     buffers: [AudioBuffer {
@@ -202,7 +214,11 @@ mod budget {
         };
         let output_side = |seconds: f64| {
             let mut samples = [[0.0_f32; 2]; FRAMES];
-            paced(seconds, 1, |_, _| {
+            paced(seconds, 1, |index, due| {
+                let time = OutputTime {
+                    now_tick: now(),
+                    device: Some((index * FRAMES as u64, due)),
+                };
                 let mut list = AudioBufferList {
                     count: 1,
                     buffers: [AudioBuffer {
@@ -212,7 +228,7 @@ mod budget {
                     }],
                 };
                 // SAFETY: The descriptor names exclusively owned stereo storage.
-                unsafe { output.process(&raw mut list, None) };
+                unsafe { output.process(&raw mut list, Some(time)) };
                 black_box(&samples);
             })
         };
@@ -228,7 +244,6 @@ mod budget {
                     scope.spawn(|| capture_side(seconds).map_err(|error| error.to_string())),
                 )
             };
-            stop.store(true, std::sync::atomic::Ordering::Relaxed);
             let share = measured
                 .join()
                 .map_err(|_| "a callback thread panicked")??;
@@ -378,7 +393,7 @@ mod budget {
         let part = arguments.next().ok_or("name a part")?;
         let seconds: f64 = arguments.next().ok_or("give the seconds")?.parse()?;
         let share = match part.as_str() {
-            "capture" | "output" => callback(&part, seconds)?,
+            "capture" | "output" | "resampled-output" => callback(&part, seconds)?,
             "driver" => driver(seconds)?,
             "wake" => paced(seconds, 1, |_, _| {})?,
             _ => return Err("unknown part".into()),

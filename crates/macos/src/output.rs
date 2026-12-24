@@ -3,7 +3,7 @@ use crate::buffers;
 use crate::callback_gate::CallbackGate;
 use crate::source_clock::SourceClock;
 use channelbridge_audio::StereoFrame;
-use channelbridge_audio::output_processor::OutputProcessor;
+use channelbridge_audio::output_processor::{OutputProcessor, OutputTime};
 use channelbridge_audio::routing::AtomicRouting;
 use channelbridge_core::worker::OutputGate;
 use channelbridge_hal_abi::AudioBufferList;
@@ -11,6 +11,7 @@ use std::cell::UnsafeCell;
 use std::panic;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
+use std::sync::atomic::AtomicI64;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
@@ -37,6 +38,8 @@ pub struct OutputCallback {
     fifo_max: AtomicU64,
     buffered_target: AtomicU64,
     correction_ppm: AtomicU64,
+    /// What `OutputProcessor::wanted_offset_ppb` last returned. `i64::MIN` stands for `None`.
+    wanted_offset_ppb: AtomicI64,
     /// Both channel peaks from one completed valid callback, packed together.
     peak: AtomicU64,
 }
@@ -92,6 +95,7 @@ impl OutputCallback {
             fifo_max: AtomicU64::new(0),
             buffered_target: AtomicU64::new(buffered_target),
             correction_ppm: AtomicU64::new(f64::NAN.to_bits()),
+            wanted_offset_ppb: AtomicI64::new(i64::MIN),
             peak: AtomicU64::new(u64::MAX),
         })
     }
@@ -104,6 +108,10 @@ impl OutputCallback {
     pub fn with_output_gate(mut self, gate: OutputGate) -> Self {
         self.output_gate = gate;
         self
+    }
+    fn publish_offset(&self, processor: &OutputProcessor) {
+        let offset = processor.wanted_offset_ppb().map_or(i64::MIN, i64::from);
+        self.wanted_offset_ppb.store(offset, Ordering::Relaxed);
     }
     #[must_use]
     pub fn stats(&self) -> OutputStats {
@@ -132,11 +140,17 @@ impl OutputCallback {
             failed: self.gate.failed(),
         }
     }
+    /// The offset that the virtual device's clock should have, in parts per billion. `None` means
+    /// that the clock is not to be touched.
+    #[must_use]
+    pub fn wanted_offset_ppb(&self) -> Option<i32> {
+        i32::try_from(self.wanted_offset_ppb.load(Ordering::Relaxed)).ok()
+    }
     /// # Safety
     /// HAL grants exclusive writable ownership of the complete descriptor list
     /// and its native interleaved float32 stereo payload for this invocation.
     /// The context remains alive until the IOProc is deregistered.
-    pub unsafe fn process(&self, output: *mut AudioBufferList, source_speed: Option<f64>) {
+    pub unsafe fn process(&self, output: *mut AudioBufferList, time: Option<OutputTime>) {
         self.callbacks.fetch_add(1, Ordering::Relaxed);
         // Validate and silence even when processing is rejected. The caller's
         // exclusive output-buffer ownership does not depend on the DSP gate.
@@ -159,47 +173,44 @@ impl OutputCallback {
             state.processor.set_generation(route.generation);
             self.buffered_target
                 .store(state.processor.target_frames() as u64, Ordering::Release);
+            let source_speed = self.source_clock.speed(route.generation);
             if !route.sending || self.output_gate.blocked() {
+                state.processor.idle(output.len(), source_speed);
+                self.publish_offset(&state.processor);
                 state.gain = 0.0;
                 self.peak.store(0, Ordering::Release);
                 return;
             }
             let frames = &mut state.scratch[..output.len()];
             let fifo_before = state.processor.fifo_frames() as u64;
-            let report = state.processor.render(
-                frames,
-                source_speed.or_else(|| self.source_clock.speed(route.generation)),
-            );
+            let report = state.processor.render_at(frames, source_speed, time);
+            self.publish_offset(&state.processor);
             self.buffered_target
                 .store(state.processor.target_frames() as u64, Ordering::Release);
             // Muted callbacks still advance DSP and consume queued input.
             let target = if self.output_gate.muted() { 0.0 } else { 1.0 };
-            let output_samples = output.iter_mut().zip(frames.iter());
-            for (destination, frame) in output_samples {
-                if state.gain < target {
-                    state.gain = (state.gain + 1.0 / 64.0).min(target);
-                } else if state.gain > target {
-                    state.gain = (state.gain - 1.0 / 64.0).max(target);
-                }
+            let mut output_samples = output.iter_mut().zip(frames.iter());
+            while state.gain != target {
+                let Some((destination, frame)) = output_samples.next() else {
+                    break;
+                };
+                state.gain = if state.gain < target {
+                    (state.gain + 1.0 / 64.0).min(target)
+                } else {
+                    (state.gain - 1.0 / 64.0).max(target)
+                };
                 *destination = [frame.left * state.gain, frame.right * state.gain];
+            }
+            for (destination, frame) in output_samples {
+                *destination = [frame.left * target, frame.right * target];
             }
             // Stop may have arrived during the render, including a complete Stop/Start.
             if self.output_gate.blocked() || self.routing.load().generation != route.generation {
                 output.fill([0.0; 2]);
                 state.gain = 0.0;
             }
-            let peak = output.iter().try_fold([0.0_f32; 2], |peak, frame| {
-                frame
-                    .iter()
-                    .all(|value| value.is_finite())
-                    .then(|| [peak[0].max(frame[0].abs()), peak[1].max(frame[1].abs())])
-            });
-            self.peak.store(
-                peak.map_or(u64::MAX, |peak| {
-                    u64::from(peak[0].to_bits()) | (u64::from(peak[1].to_bits()) << 32)
-                }),
-                Ordering::Release,
-            );
+            self.peak
+                .store(peak(output).unwrap_or(u64::MAX), Ordering::Release);
             self.missing
                 .fetch_add(report.missing as u64, Ordering::Relaxed);
             if report.priming {
@@ -232,6 +243,22 @@ impl OutputCallback {
                 .fetch_add(output.len() as u64, Ordering::Relaxed);
         }
     }
+}
+
+/// The largest magnitude per side, both in one word, or `None` if a sample is not finite.
+#[must_use]
+fn peak(output: &[[f32; 2]]) -> Option<u64> {
+    // Without their sign, floating-point bits have the order of the values, and infinities and
+    // NaN come last. Integers let the compiler use vector instructions here.
+    let magnitude = |sample: f32| sample.abs().to_bits();
+    let [left, right] = output.iter().fold([0; 2], |peak, frame| {
+        [
+            magnitude(frame[0]).max(peak[0]),
+            magnitude(frame[1]).max(peak[1]),
+        ]
+    });
+    let finite = left.max(right) < f32::INFINITY.to_bits();
+    finite.then(|| u64::from(left) | (u64::from(right) << 32))
 }
 
 #[cfg(test)]

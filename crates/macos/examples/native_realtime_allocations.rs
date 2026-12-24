@@ -4,7 +4,7 @@ mod native {
     use channelbridge_audio::capture_processor::CaptureProcessor;
     use channelbridge_audio::fifo;
     use channelbridge_audio::meters;
-    use channelbridge_audio::output_processor::OutputProcessor;
+    use channelbridge_audio::output_processor::{OutputProcessor, OutputTime, SteerableClock};
     use channelbridge_audio::routing::AtomicRouting;
     use channelbridge_audio::routing::Mode;
     use channelbridge_audio::routing::Selection;
@@ -65,7 +65,8 @@ mod native {
         }
     }
 
-    pub fn run() {
+    /// With `steered`, samples pass unchanged. Otherwise the resampler runs.
+    pub fn run(steered: bool) {
         let selected = Selection::new(3, 7, Mode::Stereo)
             .expect("fixture channel numbers are nonzero and within the selection encoding");
         let routing = Arc::new(AtomicRouting::new(selected));
@@ -96,9 +97,19 @@ mod native {
             "fixture rate and host frequency are nonzero; fixed callback scratch allocation fits",
         );
         let capture = CaptureCallback::new(layout, processor);
-        let processor = OutputProcessor::new(consumer, 48000, 48000, 768).expect(
+        let mut processor = OutputProcessor::new(consumer, 48000, 48000, 768).expect(
             "fixture rates are supported and the target lies above lookahead within queue capacity",
         );
+        if steered {
+            let clock = SteerableClock {
+                ticks_per_second: 24_000_000,
+                period_frames: 16_384,
+                offset_ppb: 0,
+            };
+            processor = processor
+                .steering(48000, clock)
+                .expect("equal nominal rates can be steered");
+        }
         let gate = OutputGate::default();
         let output = OutputCallback::new(processor, Arc::clone(&routing))
             .expect("fixture can allocate the fixed 4096-frame callback scratch buffer")
@@ -157,10 +168,14 @@ mod native {
                     capture.process(&input, &time, &time);
                 }
             }
+            let output_time = OutputTime {
+                now_tick: time.host_time,
+                device: Some((index * 512, time.host_time)),
+            };
             // SAFETY: destination describes the live, exclusively writable stereo
             // array for this call.
             unsafe {
-                output.process(&mut destination, None);
+                output.process(&mut destination, Some(output_time));
             }
             let _ = reader.level(2, time.host_time);
         }
@@ -168,7 +183,7 @@ mod native {
         let allocated = ALLOCATIONS.load(Ordering::Acquire);
         let freed = DEALLOCATIONS.load(Ordering::Acquire);
         println!(
-            "Native capture + output adapters: allocations={allocated}, deallocations={freed} (preview, transfer, mute, shortage, restart)"
+            "Native capture + output adapters: allocations={allocated}, deallocations={freed} (steered={steered}: preview, transfer, mute, shortage, restart)"
         );
         assert_eq!(allocated, 0);
         assert_eq!(freed, 0);
@@ -180,7 +195,8 @@ mod native {
 }
 #[cfg(target_os = "macos")]
 fn main() {
-    native::run();
+    native::run(false);
+    native::run(true);
 }
 #[cfg(not(target_os = "macos"))]
 fn main() {

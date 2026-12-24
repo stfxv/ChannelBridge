@@ -145,7 +145,7 @@ impl CaptureCallback {
                 buffers.channels(),
                 now.host_time,
                 timestamp,
-                |frame, channel| buffers.sample(frame, channel).unwrap_or(0.0),
+                |channel| buffers.channel(channel),
             );
             self.source_clock.publish(
                 report.generation,

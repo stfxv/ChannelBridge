@@ -1,6 +1,8 @@
 //! Control-thread IOProc ownership and callback-context lifetime.
 use crate::capture::CaptureCallback;
 use crate::output::OutputCallback;
+use channelbridge_audio::FramePosition;
+use channelbridge_audio::output_processor::OutputTime;
 use channelbridge_hal_abi as hal_abi;
 use channelbridge_hal_abi::AudioBufferList;
 use channelbridge_hal_abi::AudioTimestamp;
@@ -102,17 +104,42 @@ impl Handler for OutputCallback {
     }
     unsafe fn process(
         &self,
-        _now: *const AudioTimestamp,
+        now: *const AudioTimestamp,
         _input: *const AudioBufferList,
         _input_time: *const AudioTimestamp,
         output: *mut AudioBufferList,
-        _output_time: *const AudioTimestamp,
+        output_time: *const AudioTimestamp,
     ) {
-        // SAFETY: Handler forwards the exclusive HAL output borrow for this invocation.
+        // SAFETY: Handler forwards the HAL timestamps and the exclusive output borrow for this
+        // invocation.
         unsafe {
-            OutputCallback::process(self, output, None);
+            OutputCallback::process(self, output, callback_time(now, output_time));
         }
     }
+}
+/// Returns `None` if HAL gave no host time for the callback.
+///
+/// # Safety
+/// Each pointer is null or names a timestamp that is readable for this call.
+#[must_use]
+unsafe fn callback_time(
+    now: *const AudioTimestamp,
+    output_time: *const AudioTimestamp,
+) -> Option<OutputTime> {
+    const HOST_TIME: u32 = 2;
+    const SAMPLE_AND_HOST_TIME: u32 = 3;
+    let read = |time: *const AudioTimestamp, valid: u32| {
+        // SAFETY: The caller keeps a timestamp that is not null readable.
+        let time = (!time.is_null()).then(|| unsafe { time.read_unaligned() })?;
+        (time.flags & valid == valid).then_some(time)
+    };
+    Some(OutputTime {
+        now_tick: read(now, HOST_TIME)?.host_time,
+        device: read(output_time, SAMPLE_AND_HOST_TIME).and_then(|time| {
+            let frame = FramePosition::from_sample_time(time.sample_time)?;
+            Some((frame.get(), time.host_time))
+        }),
+    })
 }
 struct Context<T> {
     handler: T,
