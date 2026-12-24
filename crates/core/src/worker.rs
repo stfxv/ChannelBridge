@@ -1261,7 +1261,7 @@ mod tests {
     fn manual_stop_arriving_during_return_inventory_wins_before_open() {
         struct PresenceBackend {
             present: Arc<AtomicBool>,
-            inventory_count: Arc<AtomicUsize>,
+            refused: Arc<AtomicBool>,
             entered: mpsc::Sender<()>,
             release: Option<mpsc::Receiver<()>>,
             sends: Arc<Mutex<Vec<bool>>>,
@@ -1270,7 +1270,6 @@ mod tests {
             type Pending = ();
             type Session = ();
             fn devices(&mut self) -> Result<crate::view::DeviceInventory, String> {
-                self.inventory_count.fetch_add(1, Ordering::Release);
                 if !self.present.load(Ordering::Acquire) {
                     return Ok(crate::view::DeviceInventory::default());
                 }
@@ -1296,6 +1295,7 @@ mod tests {
                 if self.present.load(Ordering::Acquire) {
                     Ok(())
                 } else {
+                    self.refused.store(true, Ordering::Release);
                     Err("absent".into())
                 }
             }
@@ -1320,13 +1320,13 @@ mod tests {
             }
         }
         let present = Arc::new(AtomicBool::new(false));
-        let inventory_count = Arc::new(AtomicUsize::new(0));
+        let refused = Arc::new(AtomicBool::new(false));
         let sends = Arc::new(Mutex::new(Vec::new()));
         let (entered, entry) = mpsc::channel();
         let (release, gate) = mpsc::channel();
         let backend = PresenceBackend {
             present: Arc::clone(&present),
-            inventory_count: Arc::clone(&inventory_count),
+            refused: Arc::clone(&refused),
             entered,
             release: Some(gate),
             sends: Arc::clone(&sends),
@@ -1344,7 +1344,8 @@ mod tests {
             .send(Command::PermissionChanged(true))
             .expect("running worker has room for the initial permission command");
         let deadline = Instant::now() + Duration::from_secs(2);
-        while inventory_count.load(Ordering::Acquire) == 0 {
+        // The turn that refuses a session has read the inventory before, so it saw no input.
+        while !refused.load(Ordering::Acquire) {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(1));
         }
