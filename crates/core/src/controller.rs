@@ -684,6 +684,12 @@ mod tests {
             assert_eq!(worker.state(), CaptureState::Previewing);
             worker.backend.health_error = true;
             worker.tick(1003);
+            assert_eq!(worker.state(), CaptureState::Recovering);
+            assert_eq!(worker.error(), Some("output stopped advancing"));
+            assert_eq!(
+                worker.backend.closes, worker.backend.opens,
+                "a session whose callbacks stalled must not stay open"
+            );
             worker.backend.health_error = false;
             worker.tick(2003);
             assert!(!worker.wanted_send());
@@ -729,6 +735,38 @@ mod tests {
             );
             assert_eq!(worker.backend.opens, 1);
         }
+    }
+
+    #[test]
+    fn absent_input_is_retried_after_one_to_thirty_seconds_until_another_is_chosen() {
+        let mut worker = controller();
+        worker
+            .command(Command::PermissionChanged(true))
+            .expect("fixture controller has not received Quit");
+        worker.backend.negotiate_fail = true;
+        let mut attempts = Vec::new();
+        for now_ms in 0..=91000 {
+            let before = worker.backend.negotiations;
+            worker.tick(now_ms);
+            if worker.backend.negotiations > before {
+                attempts.push(now_ms);
+            }
+        }
+        assert_eq!(attempts, [0, 1000, 3000, 7000, 15000, 31000, 61000, 91000]);
+        worker.backend.negotiate_fail = false;
+        worker.backend.ready = true;
+        worker
+            .command(Command::Configure(Config {
+                device_uid: "other".into(),
+                ..worker.config().clone()
+            }))
+            .expect("fixture device and channels validate; fake save and teardown hooks succeed");
+        worker.tick(91001);
+        assert_eq!(
+            worker.state(),
+            CaptureState::Previewing,
+            "the new input must not wait for the absent one's retry"
+        );
     }
 
     #[test]
@@ -1286,6 +1324,7 @@ mod tests {
         worker
             .command(Command::Start)
             .expect("fixture controller has not received Quit");
+        assert_eq!(worker.state(), CaptureState::Sending);
         worker.backend.healthy = false;
         worker.tick(1030);
         worker.backend.healthy = true;
