@@ -1,3 +1,5 @@
+// Format with `{}` (Display). Clippy checks only the print and write macros, not `format!`.
+#![cfg_attr(not(test), deny(clippy::use_debug))]
 #[cfg(target_os = "macos")]
 mod input_meters;
 #[cfg(target_os = "macos")]

@@ -7,6 +7,7 @@ use objc2::runtime::AnyObject;
 use objc2::sel;
 use objc2_app_kit::{NSApplication, NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem};
 use objc2_foundation::{NSString, ns_string};
+use std::cell::Cell;
 
 pub(crate) fn send_action(wanted_send: bool) -> (&'static NSString, objc2::runtime::Sel) {
     if wanted_send {
@@ -24,6 +25,29 @@ pub struct StatusMenu {
     idle_image: Option<Retained<NSImage>>,
     send_image: Option<Retained<NSImage>>,
     mute_image: Option<Retained<NSImage>>,
+    shown: Cell<Option<Shown>>,
+}
+/// The window and the menu show the same words for one state.
+#[must_use]
+pub(crate) fn state_text(state: CaptureState) -> &'static str {
+    match state {
+        CaptureState::Idle => "送出停止中",
+        CaptureState::Connecting => "音声を接続しています",
+        CaptureState::Previewing => "入力確認中 · 送出停止",
+        CaptureState::Sending => "送出中",
+        CaptureState::Recovering => "音声の再接続待ち",
+        CaptureState::Suspended => "スリープ中 · 復帰を待っています",
+        CaptureState::Blocked => "音声を開始できません",
+    }
+}
+/// Everything the menu bar item depends on.
+#[derive(Clone, Copy, PartialEq)]
+struct Shown {
+    state: CaptureState,
+    wanted_send: bool,
+    muted: bool,
+    can_send: bool,
+    can_mute: bool,
 }
 impl StatusMenu {
     pub fn new(main: MainThreadMarker, target: &AnyObject) -> Self {
@@ -89,6 +113,7 @@ impl StatusMenu {
             idle_image: image("mic"),
             send_image: image("mic.fill"),
             mute_image: image("mic.slash"),
+            shown: Cell::new(None),
         }
     }
     pub fn update(
@@ -98,48 +123,57 @@ impl StatusMenu {
         can_start: bool,
         can_mute: bool,
     ) {
+        let shown = Shown {
+            state: snapshot.state,
+            wanted_send: snapshot.wanted_send,
+            muted: snapshot.config.muted,
+            can_send: !snapshot.finished && (snapshot.wanted_send || can_start),
+            can_mute: can_mute && !snapshot.finished,
+        };
+        // AppKit redraws the menu bar item on every write, even if nothing changed.
+        if self.shown.get() != Some(shown) {
+            self.shown.set(self.write(main, shown).then_some(shown));
+        }
+    }
+    /// Gets no snapshot, so a value that is missing from `Shown` cannot be written here.
+    /// Returns false if the status bar had no button to receive the values.
+    #[must_use]
+    fn write(&self, main: MainThreadMarker, shown: Shown) -> bool {
         self.state
-            .setTitle(&NSString::from_str(match snapshot.state {
-                CaptureState::Idle => "入力確認待ち",
-                CaptureState::Connecting => "接続中",
-                CaptureState::Previewing => "入力確認中 · 送出停止",
-                CaptureState::Sending => "送出中",
-                CaptureState::Recovering => "再接続待ち",
-                CaptureState::Suspended => "スリープ中 · 復帰待ち",
-                CaptureState::Blocked => "入力確認を開始できません",
-            }));
-        let (title, action) = send_action(snapshot.wanted_send);
+            .setTitle(&NSString::from_str(state_text(shown.state)));
+        let (title, action) = send_action(shown.wanted_send);
         self.send.setTitle(title);
         // SAFETY: both selectors are implemented by the retained application delegate.
         unsafe {
             self.send.setAction(Some(action));
         }
-        self.send
-            .setEnabled(!snapshot.finished && (snapshot.wanted_send || can_start));
-        self.mute.setTitle(if snapshot.config.muted {
+        self.send.setEnabled(shown.can_send);
+        self.mute.setTitle(if shown.muted {
             ns_string!("ミュート解除")
         } else {
             ns_string!("ミュート")
         });
-        self.mute.setEnabled(can_mute && !snapshot.finished);
-        if let Some(button) = self.item.button(main) {
-            let image = if snapshot.config.muted {
-                &self.mute_image
-            } else if snapshot.state == CaptureState::Sending {
-                &self.send_image
-            } else {
-                &self.idle_image
-            };
-            button.setImage(image.as_deref());
-            button.setTitle(if image.is_none() {
-                ns_string!("CB")
-            } else {
-                ns_string!("")
-            });
-            button.setToolTip(Some(&NSString::from_str(
-                channelbridge_contract::DEPLOYMENT.app_name,
-            )));
-        }
+        self.mute.setEnabled(shown.can_mute);
+        let Some(button) = self.item.button(main) else {
+            return false;
+        };
+        let image = if shown.muted {
+            &self.mute_image
+        } else if shown.state == CaptureState::Sending {
+            &self.send_image
+        } else {
+            &self.idle_image
+        };
+        button.setImage(image.as_deref());
+        button.setTitle(if image.is_none() {
+            ns_string!("CB")
+        } else {
+            ns_string!("")
+        });
+        button.setToolTip(Some(&NSString::from_str(
+            channelbridge_contract::DEPLOYMENT.app_name,
+        )));
+        true
     }
 }
 impl Drop for StatusMenu {

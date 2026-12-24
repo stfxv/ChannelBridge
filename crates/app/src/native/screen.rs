@@ -361,19 +361,13 @@ impl Screen {
         } else {
             match snapshot.state {
                 CaptureState::Idle if !permission.allowed() => "マイク権限を確認してください",
-                CaptureState::Idle => "送出停止中",
-                CaptureState::Connecting => "音声を接続しています",
-                CaptureState::Previewing => "入力確認中 · 送出停止",
-                CaptureState::Sending => "送出中",
-                CaptureState::Recovering => "音声の再接続待ち",
-                CaptureState::Suspended => "スリープ中 · 復帰を待っています",
                 CaptureState::Blocked if !permission.allowed() => match permission {
                     Permission::NotDetermined => "入力確認にはマイクの許可が必要です",
                     Permission::Denied => "システム設定でマイクの許可を確認してください",
                     Permission::Restricted => "マイクの利用が制限されています",
                     _ => "マイク権限を確認できません",
                 },
-                CaptureState::Blocked => "音声を開始できません",
+                state => crate::status_menu::state_text(state),
             }
         };
         self.status.setStringValue(&NSString::from_str(status));

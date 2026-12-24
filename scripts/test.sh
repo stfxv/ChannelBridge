@@ -3,6 +3,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/rust-env.sh
+# A renamed or deleted test must not leave a rule in AGENTS.md without its check.
+enforcers="$(grep -oE '`([a-z0-9]+(_[a-z0-9]+){2,}|[A-Za-z_-]+/[A-Za-z0-9_./-]+)`' AGENTS.md | tr -d '`')"
+for name in $enforcers; do
+    if [[ ! -e "$name" ]] && ! grep -rqE "fn $name\(" crates; then
+        printf 'AGENTS.md names a missing test or file: %s\n' "$name" >&2
+        exit 1
+    fi
+done
 rustc --version
 lean_release="$(sed 's/.*://' verification/lean-toolchain)"
 active_lean="$(cd verification && lean --version 2>&1)" || true
