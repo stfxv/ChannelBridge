@@ -141,8 +141,7 @@ fn selection(config: &Config) -> Result<Selection, String> {
         channelbridge_core::Mode::Stereo => Mode::Stereo,
         channelbridge_core::Mode::Mix => Mode::Mix,
     };
-    Selection::new(config.left, config.right, mode, config.muted)
-        .ok_or("invalid input selection".into())
+    Selection::new(config.left, config.right, mode).ok_or("invalid input selection".into())
 }
 #[must_use]
 fn same_format(a: &StreamFormat, b: &StreamFormat) -> bool {
@@ -154,6 +153,82 @@ fn same_format(a: &StreamFormat, b: &StreamFormat) -> bool {
         && a.bytes_per_frame == b.bytes_per_frame
         && a.channels_per_frame == b.channels_per_frame
         && a.bits_per_channel == b.bits_per_channel
+}
+#[must_use]
+fn same_streams(current: &[devices::Stream], opened: &[devices::Stream]) -> bool {
+    current.len() == opened.len()
+        && current.iter().zip(opened).all(|(a, b)| {
+            a.id == b.id
+                && same_format(&a.virtual_format, &b.virtual_format)
+                && same_format(&a.physical_format, &b.physical_format)
+        })
+}
+/// What a look at the devices proves about an open session.
+#[must_use]
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    Unchanged,
+    /// The reason is shown to the user.
+    Changed(String),
+    /// A read failed, and what could be read is unchanged.
+    Unreadable,
+}
+/// What the open session was built on.
+struct Opened<'session> {
+    source: hal_abi::ObjectId,
+    target: hal_abi::ObjectId,
+    rate: f64,
+    source_streams: &'session [devices::Stream],
+    virtual_streams: &'session [devices::Stream],
+}
+impl Opened<'_> {
+    fn compare(
+        &self,
+        list: Result<Vec<Result<devices::Device, devices::Error>>, devices::Error>,
+        config: &Config,
+        mut streams: impl FnMut(hal_abi::ObjectId, u32) -> Result<Vec<devices::Stream>, devices::Error>,
+    ) -> Verdict {
+        let Ok(list) = list else {
+            return Verdict::Unreadable;
+        };
+        let changed = || Verdict::Changed("device or format changed".into());
+        let mut verdict = Verdict::Unchanged;
+        let source = devices::find(&list, &config.device_uid);
+        let target = devices::find(&list, channelbridge_contract::DEPLOYMENT.device_uid);
+        for (found, id) in [(source, self.source), (target, self.target)] {
+            match found {
+                Ok(device) if device.id == id && device.rate == self.rate => {}
+                Ok(_) => return changed(),
+                Err(devices::Missing::Unreadable(_)) => verdict = Verdict::Unreadable,
+                Err(missing @ (devices::Missing::Absent | devices::Missing::Ambiguous)) => {
+                    return Verdict::Changed(missing.to_string());
+                }
+            }
+        }
+        let channels = source.map_or(Ok(()), |source| {
+            config.validate_available(source.input_channels)
+        });
+        if let Err(error) = channels {
+            return Verdict::Changed(format!("{error:?}"));
+        }
+        let (input, output) = (hal_abi::fourcc(b"inpt"), hal_abi::fourcc(b"outp"));
+        let source_streams = streams(self.source, input);
+        let virtual_streams = streams(self.target, input).and_then(|mut both| {
+            both.extend(streams(self.target, output)?);
+            Ok(both)
+        });
+        for (current, opened) in [
+            (source_streams, self.source_streams),
+            (virtual_streams, self.virtual_streams),
+        ] {
+            match current {
+                Ok(current) if same_streams(&current, opened) => {}
+                Ok(_) => return changed(),
+                Err(_) => verdict = Verdict::Unreadable,
+            }
+        }
+        verdict
+    }
 }
 fn compatible_driver() -> Result<(), String> {
     let counters = crate::diagnostics::read_target_driver()
@@ -364,48 +439,17 @@ impl Backend for NativeBackend {
         if !crate::permission::status().allowed() {
             return Err("microphone permission was revoked".into());
         }
-        let devices = devices::list().map_err(|error| error.to_string())?;
-        let Some((source, target)) = devices::route_devices(&devices, &config.device_uid)? else {
-            return Ok(false);
+        let opened = Opened {
+            source: session.source_id,
+            target: session.target_id,
+            rate: f64::from(session.rate),
+            source_streams: &session.source_streams,
+            virtual_streams: &session.virtual_streams,
         };
-        if source.id != session.source_id
-            || target.id != session.target_id
-            || source.rate != f64::from(session.rate)
-            || target.rate != source.rate
-        {
-            return Ok(false);
-        }
-        config
-            .validate_available(source.input_channels)
-            .map_err(|error| format!("{error:?}"))?;
-        let streams = devices::streams(source.id, hal_abi::fourcc(b"inpt"))
-            .map_err(|error| error.to_string())?;
-        if streams.len() != session.source_streams.len()
-            || !streams.iter().zip(&session.source_streams).all(|(a, b)| {
-                a.id == b.id
-                    && same_format(&a.virtual_format, &b.virtual_format)
-                    && same_format(&a.physical_format, &b.physical_format)
-            })
-        {
-            return Ok(false);
-        }
-        let mut virtual_streams = devices::streams(target.id, hal_abi::fourcc(b"inpt"))
-            .map_err(|error| error.to_string())?;
-        virtual_streams.extend(
-            devices::streams(target.id, hal_abi::fourcc(b"outp"))
-                .map_err(|error| error.to_string())?,
-        );
-        if virtual_streams.len() != session.virtual_streams.len()
-            || !virtual_streams
-                .iter()
-                .zip(&session.virtual_streams)
-                .all(|(a, b)| {
-                    a.id == b.id
-                        && same_format(&a.virtual_format, &b.virtual_format)
-                        && same_format(&a.physical_format, &b.physical_format)
-                })
-        {
-            return Ok(false);
+        match opened.compare(devices::list(), config, devices::streams) {
+            Verdict::Changed(reason) => return Err(reason),
+            // The progress check below still ends a dead stream.
+            Verdict::Unchanged | Verdict::Unreadable => {}
         }
         let (capture, output) = session.stats();
         self.stream_health.check(
@@ -479,25 +523,119 @@ mod tests {
         let mut entries = vec![Ok(input("source")), Err(devices::Error::Hal(-1))];
         assert!(matches!(
             devices::route_devices(&entries, "source"),
-            Ok(None)
+            Err(devices::Missing::Unreadable(_))
+        ));
+        assert!(matches!(
+            devices::route_devices(&entries[..1], "source"),
+            Err(devices::Missing::Absent)
         ));
         entries.push(Ok(devices::Device {
             id: 56,
             ..input(target)
         }));
-        assert!(matches!(
-            devices::route_devices(&entries, "source"),
-            Ok(Some(_))
-        ));
+        assert!(devices::route_devices(&entries, "source").is_ok());
         for uid in ["source", target] {
             let mut alias = input(uid);
             alias.id = 71;
             entries.push(Ok(alias));
-            assert!(devices::route_devices(&entries, "source").is_err());
+            assert!(matches!(
+                devices::route_devices(&entries, "source"),
+                Err(devices::Missing::Ambiguous)
+            ));
             entries.pop();
         }
     }
 
+    #[test]
+    fn only_a_proven_device_change_ends_a_session() {
+        let target = channelbridge_contract::DEPLOYMENT.device_uid;
+        let config = Config {
+            device_uid: "source".into(),
+            ..Config::default()
+        };
+        let stream = |id| devices::Stream {
+            id,
+            virtual_format: StreamFormat::default(),
+            physical_format: StreamFormat::default(),
+        };
+        let device = |id, uid| devices::Device { id, ..input(uid) };
+        let opened = Opened {
+            source: 1,
+            target: 2,
+            rate: input("source").rate,
+            source_streams: &[stream(10)],
+            virtual_streams: &[stream(20), stream(20)],
+        };
+        let read = |id, _| Ok(vec![stream(id * 10)]);
+        let unreadable = devices::Error::Hal(-1);
+        let verdict = |list| opened.compare(Ok(list), &config, read);
+        let both = || Ok(vec![Ok(device(1, "source")), Ok(device(2, target))]);
+        let changed = |reason: &str| Verdict::Changed(reason.into());
+
+        assert_eq!(
+            verdict(vec![
+                Ok(device(1, "source")),
+                Ok(device(2, target)),
+                Err(unreadable)
+            ]),
+            Verdict::Unchanged
+        );
+        assert_eq!(
+            verdict(vec![Err(unreadable), Ok(device(2, target))]),
+            Verdict::Unreadable
+        );
+        assert_eq!(
+            opened.compare(Err(unreadable), &config, read),
+            Verdict::Unreadable
+        );
+        assert_eq!(
+            opened.compare(both(), &config, |_, _| Err(unreadable)),
+            Verdict::Unreadable
+        );
+
+        assert!(matches!(
+            verdict(vec![Ok(device(2, target))]),
+            Verdict::Changed(_)
+        ));
+        assert_eq!(
+            verdict(vec![Ok(device(3, "source")), Ok(device(2, target))]),
+            changed("device or format changed")
+        );
+        assert_eq!(
+            opened.compare(both(), &config, |id, _| Ok(vec![stream(id)])),
+            changed("device or format changed")
+        );
+        assert_eq!(
+            verdict(vec![
+                Ok(device(1, "source")),
+                Ok(device(2, target)),
+                Ok(device(4, "source")),
+            ]),
+            changed("duplicate device UID")
+        );
+        let mut no_channels = device(1, "source");
+        no_channels.input_channels = 0;
+        assert!(matches!(
+            verdict(vec![Ok(no_channels), Ok(device(2, target))]),
+            Verdict::Changed(reason) if reason != "device or format changed"
+        ));
+
+        // A failed read of one device does not hide a proven change of the other.
+        assert_eq!(
+            verdict(vec![Err(unreadable), Ok(device(3, target))]),
+            changed("device or format changed")
+        );
+        for failing in [1, 2] {
+            assert_eq!(
+                opened.compare(both(), &config, |id, _| if id == failing {
+                    Err(unreadable)
+                } else {
+                    Ok(Vec::new())
+                }),
+                changed("device or format changed")
+            );
+        }
+    }
     #[test]
     fn inventory_excludes_ambiguous_uids_before_reading_formats() {
         use channelbridge_core::view::InventoryCompleteness;

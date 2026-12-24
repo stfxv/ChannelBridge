@@ -9,6 +9,7 @@ use channelbridge_audio::output_processor::OutputProcessor;
 use channelbridge_audio::routing::AtomicRouting;
 use channelbridge_audio::routing::Mode;
 use channelbridge_audio::routing::Selection;
+use channelbridge_core::worker::OutputGate;
 use channelbridge_hal_abi as hal_abi;
 use channelbridge_hal_abi::AudioBuffer;
 use channelbridge_hal_abi::AudioBufferList;
@@ -44,6 +45,7 @@ struct Player {
     capture: CaptureCallback,
     output: OutputCallback,
     routing: Arc<AtomicRouting>,
+    gate: OutputGate,
     /// Holds packets back. All overdue packets arrive together once this clears.
     capture_stalled: bool,
     packets: u64,
@@ -65,7 +67,7 @@ impl Player {
             reserved: 0,
         };
         let layout = CaptureLayout::try_new(&[format]).expect("native stereo float32 is supported");
-        let routing = Arc::new(AtomicRouting::new(selection(/* muted */ false)));
+        let routing = Arc::new(AtomicRouting::new(selection()));
         let (writer, _) =
             meters::meter_bank(2, TICKS_PER_SECOND).expect("two meters fit in memory");
         let (producer, consumer) =
@@ -82,27 +84,30 @@ impl Player {
         let processor =
             OutputProcessor::new(consumer, schedule.rate, schedule.rate, schedule.target)
                 .expect("the target fits the queue and exceeds the filter lookahead");
+        let gate = OutputGate::default();
         let output = OutputCallback::new(processor, Arc::clone(&routing))
             .expect("callback storage fits in memory")
-            .with_source_clock(capture.source_clock());
+            .with_source_clock(capture.source_clock())
+            .with_output_gate(gate.clone());
         let player = Self {
             schedule,
             source,
             capture,
             output,
             routing,
+            gate,
             capture_stalled: false,
             packets: 0,
             blocks: 0,
             heard: Vec::new(),
         };
-        player.route(/* muted */ false, /* sending */ true);
+        player.route(/* sending */ true);
         player
     }
 
-    fn route(&self, muted: bool, sending: bool) {
+    fn route(&self, sending: bool) {
         self.routing
-            .configure(selection(muted), sending, /* overview */ false)
+            .configure(selection(), sending, /* overview */ false)
             .expect("a few route changes stay within the generation space");
     }
 
@@ -170,8 +175,8 @@ impl Player {
     }
 }
 
-fn selection(muted: bool) -> Selection {
-    Selection::new(1, 2, Mode::Stereo, muted).expect("channels one and two are encodable")
+fn selection() -> Selection {
+    Selection::new(1, 2, Mode::Stereo).expect("channels one and two are encodable")
 }
 
 fn stereo_buffer(samples: &mut [Frame]) -> AudioBufferList {
@@ -228,23 +233,23 @@ const VOICE: Schedule = Schedule {
 
 #[test]
 fn listener_hears_a_ramp_when_muting_and_unmuting() {
-    // Blocks shorter than the ramp let a route change land in the middle of one.
+    // Blocks shorter than the ramp let a mute change land in the middle of one.
     let mut player = Player::new(Schedule { block: 48, ..VOICE }, constant);
     player.play(60);
     let muted = player.heard.len();
     assert!(all_at(&player.heard[muted - 1..], LEVEL));
 
-    player.route(/* muted */ true, /* sending */ true);
+    player.gate.set_muted(true);
     player.play(20);
     assert!(all_silent(&player.heard[muted + RAMP_FRAMES..]));
 
     let unmuted = player.heard.len();
-    player.route(/* muted */ false, /* sending */ true);
+    player.gate.set_muted(false);
     player.play(20);
     assert!(all_at(&player.heard[unmuted + RAMP_FRAMES..], LEVEL));
 
     for muted in [true, false, true, false] {
-        player.route(muted, /* sending */ true);
+        player.gate.set_muted(muted);
         player.play(1);
     }
     let steepest = steepest_ramp(&player.heard[muted - 1..]);
@@ -259,12 +264,12 @@ fn listener_hears_a_ramp_on_start_and_silence_after_stop() {
     assert!(all_at(&player.heard[stopped - 1..], LEVEL));
 
     // Stop may cut the signal at once, so only the silence after a ramp's length is required.
-    player.route(/* muted */ false, /* sending */ false);
+    player.route(/* sending */ false);
     player.play(4);
     assert!(all_silent(&player.heard[stopped + RAMP_FRAMES..]));
 
     let restarted = player.heard.len();
-    player.route(/* muted */ false, /* sending */ true);
+    player.route(/* sending */ true);
     player.play(6);
     assert!(all_at(&player.heard[player.heard.len() - 1..], LEVEL));
     for started in [&player.heard[..stopped], &player.heard[restarted - 1..]] {

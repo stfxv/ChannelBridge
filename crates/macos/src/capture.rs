@@ -200,7 +200,7 @@ mod tests {
     use std::sync::Arc;
     #[test]
     fn native_buffers_reach_preview_and_fifo_without_reentrant_state_access() {
-        let selection = Selection::new(2, 1, Mode::Stereo, false)
+        let selection = Selection::new(2, 1, Mode::Stereo)
             .expect("fixture channel numbers are nonzero and within the selection encoding");
         let routing = Arc::new(AtomicRouting::new(selection));
         let (meters, reader) = meters::meter_bank(2, 48_000)
@@ -305,7 +305,7 @@ mod tests {
         // An unavailable saved channel is distinct from malformed callbacks.
         routing
             .configure(
-                Selection::new(3, 1, Mode::Stereo, false).expect(
+                Selection::new(3, 1, Mode::Stereo).expect(
                     "fixture channel numbers are nonzero and within the selection encoding",
                 ),
                 /* sending */ true,

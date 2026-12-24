@@ -345,6 +345,51 @@ fn shutdown_without_remaining_configuration_preserves_prior_command_error() {
         .expect("fixture worker completes without panic");
 }
 #[test]
+fn saved_mute_keeps_the_error_of_an_earlier_edit() {
+    for quit_during_save in [false, true] {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let log = events.clone();
+        let (saving, save) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let worker = Worker::spawn(config("source"), move || {
+            Ok(Fake {
+                events: log,
+                saving: Some(saving),
+                save_gate: Some(gate),
+                ..Fake::default()
+            })
+        })
+        .expect("fixture worker thread can be created with its fake backend");
+        worker
+            .send(Command::Configure(config("fail")))
+            .expect("worker admission is open and the fixture command sequence fits its queue");
+        save.recv_timeout(Duration::from_secs(3))
+            .expect("fixture sender signals this rendezvous before dropping its channel");
+        worker.set_muted(true);
+        if quit_during_save {
+            worker.request_shutdown();
+        }
+        release
+            .send(())
+            .expect("gated fake backend retains its receiver until the test releases it");
+        let snapshot = wait(&worker, |snapshot| {
+            snapshot.configuration_attempt == 1 && snapshot.finished == quit_during_save
+        });
+        assert_eq!(snapshot.command_error.as_deref(), Some("save failed"));
+        assert!(snapshot.config.muted);
+        assert_eq!(
+            *events
+                .lock()
+                .expect("fixture threads do not panic while holding this mutex"),
+            ["save:fail", "save:source"],
+            "the mute is saved for the device that stays selected"
+        );
+        worker
+            .join()
+            .expect("fixture worker completes without panic");
+    }
+}
+#[test]
 fn factory_failure_completes_accepted_configuration_attempts() {
     let (release, gate) = mpsc::channel();
     let worker = Worker::spawn::<Fake>(config("source"), move || {

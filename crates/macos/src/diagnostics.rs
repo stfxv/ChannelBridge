@@ -24,16 +24,7 @@ fn decode_identity(bytes: &[u8]) -> Result<String, Box<dyn Error>> {
 }
 fn read_property(selector: u32) -> Result<Vec<u8>, Box<dyn Error>> {
     let inventory = devices::list()?;
-    let mut selected = inventory
-        .iter()
-        .filter_map(|entry| entry.as_ref().ok())
-        .filter(|device| device.uid == channelbridge_contract::DEPLOYMENT.device_uid);
-    let device = selected
-        .next()
-        .ok_or("virtual microphone driver is not loaded")?;
-    if selected.next().is_some() {
-        return Err("duplicate virtual microphone UID".into());
-    }
+    let device = devices::find(&inventory, channelbridge_contract::DEPLOYMENT.device_uid)?;
     if selector == DIAGNOSTICS_SELECTOR {
         Ok(devices::data(device.id, selector, 48)?)
     } else {

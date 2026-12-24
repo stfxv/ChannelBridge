@@ -250,8 +250,12 @@ impl Screen {
         } else {
             ns_string!("ミュート")
         });
-        self.mute_button
-            .setEnabled(self.devices.isEnabled() && !snapshot.config.device_uid.is_empty());
+        // Stays enabled during a save, because a mute must not wait for one.
+        self.mute_button.setEnabled(
+            self.settings_error.is_none()
+                && !snapshot.finished
+                && !snapshot.config.device_uid.is_empty(),
+        );
         self.auto_send_button
             .setState(isize::from(snapshot.config.auto_send_on_resume));
         self.auto_send_button
@@ -419,13 +423,11 @@ impl Screen {
         *self.action_error.borrow_mut() = worker.send(command).err();
     }
     pub(super) fn toggle_mute(&self, worker: &Worker) {
-        if self.settings_error.is_some() || self.pending_attempt.get().is_some() {
+        if self.settings_error.is_some() {
             return;
         }
-        let snapshot = worker.snapshot();
-        let mut config = snapshot.config.clone();
-        config.muted = !config.muted;
-        self.submit_config(worker, &snapshot, config);
+        worker.set_muted(!worker.snapshot().config.muted);
+        self.update(&worker.snapshot());
     }
     pub(super) fn toggle_auto_send(&self, worker: &Worker) {
         let snapshot = worker.snapshot();

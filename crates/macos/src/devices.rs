@@ -38,22 +38,51 @@ pub struct Device {
     pub output_channels: u32,
 }
 
+/// Why no single device could be named for a UID.
+#[derive(Debug, Clone, Copy)]
+pub enum Missing {
+    /// Every entry was read, and none has the UID.
+    Absent,
+    /// Several devices have the UID, and any of them could be meant.
+    Ambiguous,
+    /// An entry that could not be read may be the device.
+    Unreadable(Error),
+}
+impl fmt::Display for Missing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Absent => f.write_str("device is not connected"),
+            Self::Ambiguous => f.write_str("duplicate device UID"),
+            Self::Unreadable(error) => write!(f, "a device could not be read: {error}"),
+        }
+    }
+}
+impl std::error::Error for Missing {}
+
+pub fn find<'list>(
+    inventory: &'list [Result<Device, Error>],
+    uid: &str,
+) -> Result<&'list Device, Missing> {
+    let mut matching = inventory
+        .iter()
+        .flatten()
+        .filter(|device| device.uid == uid);
+    let first = matching.next();
+    if matching.next().is_some() {
+        return Err(Missing::Ambiguous);
+    }
+    first.ok_or_else(|| {
+        let failed = inventory.iter().find_map(|entry| entry.as_ref().err());
+        failed.map_or(Missing::Absent, |error| Missing::Unreadable(*error))
+    })
+}
+
 pub(crate) fn route_devices<'list>(
     inventory: &'list [Result<Device, Error>],
     source_uid: &str,
-) -> Result<Option<(&'list Device, &'list Device)>, &'static str> {
-    let find = |uid: &str| {
-        let mut matching = inventory
-            .iter()
-            .flatten()
-            .filter(|device| device.uid == uid);
-        let first = matching.next();
-        if matching.next().is_some() {
-            return Err("duplicate device UID");
-        }
-        Ok(first)
-    };
-    Ok(find(source_uid)?.zip(find(channelbridge_contract::DEPLOYMENT.device_uid)?))
+) -> Result<(&'list Device, &'list Device), Missing> {
+    let target = find(inventory, channelbridge_contract::DEPLOYMENT.device_uid)?;
+    Ok((find(inventory, source_uid)?, target))
 }
 
 #[derive(Debug)]
