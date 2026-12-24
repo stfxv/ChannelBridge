@@ -316,6 +316,7 @@ fn duplicate_device_selection(main: MainThreadMarker) {
     let worker = Worker::spawn(Config::default(), || Ok(FakeAudio(Arc::default())))
         .expect("duplicate fixture worker");
     let screen = Screen::new(main, None);
+    screen.routing.smoke();
     let mut snapshot = worker.snapshot();
     let device = channelbridge_core::view::DeviceChoice {
         uid: "first-uid".into(),
