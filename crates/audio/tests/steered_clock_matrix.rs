@@ -25,6 +25,25 @@ struct Case {
     seconds: f64,
     /// A driver that takes the request and ignores it.
     deaf: bool,
+    /// Resamples as with an older driver, if false.
+    steers: bool,
+    /// At the start of each of these times, one side stands still for a while. Then it catches up.
+    stall_every: f64,
+    capture_stall: f64,
+    output_stall: f64,
+}
+impl Case {
+    /// When a callback that is due at `tick` really runs.
+    fn after_stall(&self, tick: f64, start: u64, stall: f64) -> f64 {
+        let every = self.stall_every * TICKS;
+        let since = (tick - start as f64) % every;
+        // The first one comes when the audio runs.
+        if tick - (start as f64) < every || since >= stall * TICKS {
+            tick
+        } else {
+            tick - since + stall * TICKS
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -75,7 +94,13 @@ fn run(case: Case) -> Outcome {
         offset_ppb: 0,
     };
     let mut processor = OutputProcessor::new(consumer, case.rate, case.rate, target)
-        .and_then(|processor| processor.steering(case.rate, steerable))
+        .and_then(|processor| {
+            if case.steers {
+                processor.steering(case.rate, steerable)
+            } else {
+                Some(processor)
+            }
+        })
         .expect("supported rates and production buffering target");
     let mut estimator = ClockEstimator::new(case.rate, TICKS_PER_SECOND).expect("nonzero rates");
     let start = 1_000_000_u64;
@@ -114,16 +139,15 @@ fn run(case: Case) -> Outcome {
     loop {
         let captured_at =
             start as f64 + (captured + case.packet as u64) as f64 / source_rate * TICKS;
-        let next_capture = captured_at + capture_late;
-        let next_output = hal.tick_of(played) + first_output + output_late;
+        let next_capture = case.after_stall(captured_at + capture_late, start, case.capture_stall);
+        let due = hal.tick_of(played) + first_output + output_late;
+        let next_output = case.after_stall(due, start, case.output_stall);
         let now = next_capture.min(next_output).min(next_control);
         if now > end {
             break;
         }
         if now == next_control {
-            let wanted = processor
-                .wanted_offset_ppb()
-                .expect("the clock is steerable");
+            let wanted = processor.wanted_offset_ppb().unwrap_or(0);
             if requests.due(wanted, now as u64, TICKS_PER_SECOND) {
                 requests.sent(wanted, now as u64);
                 outcome.requests += 1;
@@ -167,7 +191,7 @@ fn run(case: Case) -> Outcome {
                 for frame in &output {
                     settled += 1;
                     // The first frames fade in.
-                    if settled > 64 && !case.deaf {
+                    if settled > 64 && !case.deaf && case.steers {
                         if let Some(last) = last {
                             let step = frame.left - last;
                             let wrapped = step + 0.5;
@@ -205,6 +229,10 @@ const TYPICAL: Case = Case {
     jitter: 0.0005,
     seconds: 60.0,
     deaf: false,
+    steers: true,
+    stall_every: 1.0e9,
+    capture_stall: 0.0,
+    output_stall: 0.0,
 };
 
 /// Runs every case, and returns one line for each that a listener could hear.
@@ -289,21 +317,61 @@ fn steered_clock_grid_passes_every_sample_once() {
 }
 
 #[test]
-fn a_device_that_ignores_requests_is_resampled_after_one_short_gap() {
+fn a_device_that_ignores_requests_is_resampled_without_a_gap() {
     for source_ppm in [-1000.0, -60.0, 0.0, 60.0, 1000.0] {
         for packet in [64, 512, 4096] {
             let case = Case {
                 packet,
                 source_ppm,
                 deaf: true,
+                seconds: 20.0,
                 ..TYPICAL
             };
             let outcome = run(case);
             let priming = 48_000.0 * case.seconds - outcome.produced as f64;
             println!("{source_ppm} {packet} {outcome:?} silent frames {priming:.0}");
             assert_eq!(outcome.gaps, 0, "{case:?} {outcome:?}");
-            // The first start and one more.
-            assert!(priming < 4.0 * 4096.0 + 6.0 * packet as f64, "{case:?}");
+            // Only the first start.
+            assert!(priming < 1_600.0 + 2.0 * packet as f64, "{case:?}");
         }
     }
+}
+
+/// A burst that arrives after a delay has to stay queued. One gap more is allowed, because the gaps
+/// are shorter and so leave a smaller reserve. The steered clock once skipped it, and
+/// then each further delay of the same length was heard again.
+#[test]
+fn late_callbacks_silence_no_more_than_with_the_resampler() {
+    let mut heard = 0;
+    for (packet, block) in [(64, 512), (512, 64), (4096, 512)] {
+        for stall in [0.03, 0.08] {
+            for (capture_stall, output_stall) in [(stall, 0.0), (stall, stall)] {
+                for source_ppm in [-60.0, 60.0] {
+                    let case = Case {
+                        packet,
+                        block,
+                        source_ppm,
+                        seconds: 20.0,
+                        stall_every: 3.0,
+                        capture_stall,
+                        output_stall,
+                        ..TYPICAL
+                    };
+                    let steered = run(case);
+                    let resampled = run(Case {
+                        steers: false,
+                        ..case
+                    });
+                    heard += resampled.gaps;
+                    assert!(
+                        steered.gaps <= resampled.gaps + 1
+                            // The first start can differ by a callback.
+                            && steered.produced + packet.max(block) >= resampled.produced,
+                        "{case:?}\n{steered:?}\n{resampled:?}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(heard > 0, "some delays are longer than the reserve");
 }

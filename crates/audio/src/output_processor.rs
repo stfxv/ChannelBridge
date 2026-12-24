@@ -61,6 +61,8 @@ pub struct OutputProcessor {
     publication_frames: usize,
     maximum_step: f64,
     active: bool,
+    /// The queue ran empty in this generation.
+    ran_short: bool,
     fade_position: usize,
     generation: u64,
     stale_discarded: u64,
@@ -103,6 +105,7 @@ impl OutputProcessor {
             publication_frames: 0,
             maximum_step,
             active: false,
+            ran_short: false,
             fade_position: 0,
             generation: 1,
             stale_discarded: 0,
@@ -177,6 +180,7 @@ impl OutputProcessor {
         self.controller.retarget(self.target);
         self.controller.reset();
         self.active = false;
+        self.ran_short = false;
         self.fade_position = 0;
         self.retire_old_frames()
     }
@@ -193,6 +197,14 @@ impl OutputProcessor {
     #[must_use]
     fn reserve(&self) -> usize {
         RESERVE_FRAMES.max(self.resampler.lookahead_frames() + 1)
+    }
+
+    /// Queued frames that let blocks of `consumption` frames start.
+    #[must_use]
+    fn startup(&self, consumption: usize) -> usize {
+        let packet = self.publication_frames.min(self.input.capacity());
+        self.requested_target
+            .max(packet + consumption + self.reserve())
     }
 
     fn observe_publication(&mut self, publication_frames: usize) {
@@ -292,6 +304,7 @@ impl OutputProcessor {
         source_speed: Option<f64>,
         time: Option<OutputTime>,
     ) -> RenderReport {
+        let history = self.resampler.queued_input_frames();
         let queued = self.queued();
         let packet = self.publication_frames as f64;
         // A packet is on its way for half its length on average.
@@ -303,11 +316,18 @@ impl OutputProcessor {
                 self.input
                     .level(time.now_tick, following.frames_per_tick, limit)
             })
-            .unwrap_or(queued as f64 + packet / 2.0);
+            .map_or(queued as f64 + packet / 2.0, |level| level + history as f64);
         let mut excess = level - output.len() as f64 - wanted;
         let mut report = RenderReport::default();
         if !self.active {
-            if queued < output.len() || excess < 0.0 {
+            let ready = if self.ran_short {
+                queued >= self.startup(output.len())
+            } else {
+                // The level counts on a packet that is overdue. A start does not.
+                let surely = level.min(queued as f64 + packet) - output.len() as f64;
+                queued >= output.len() && surely >= wanted
+            };
+            if !ready {
                 let seconds = output.len() as f64 / following.sample_rate;
                 following.clock.update(None, seconds, source_speed);
                 self.following = Some(following);
@@ -318,21 +338,27 @@ impl OutputProcessor {
                 }
                 return report;
             }
-            // Nothing is audible yet, so start at exactly the wanted level.
             self.retire_old_frames();
-            let skipped = (excess as usize).min(queued - output.len());
-            self.input.skip(skipped);
-            excess -= skipped as f64;
+            // The first start is at exactly the wanted level. After a shortage, what a late burst
+            // brought stays queued, so that the next delay of this length passes unheard. The
+            // clock drains it slowly.
+            if !self.ran_short {
+                let skipped = (excess as usize).min(queued - output.len());
+                self.input.skip(skipped);
+                excess -= skipped as f64;
+            }
             following.clock.restart_level();
             self.active = true;
             self.fade_position = 0;
         }
-        let popped = self.input.pop_generation(output, self.generation);
-        self.stale_discarded = self.stale_discarded.saturating_add(popped.discarded as u64);
-        report.produced = popped.received;
-        report.missing = output.len() - popped.received;
+        // An empty queue leaves room for all that arrives while this thread is late. The history
+        // is also where the resampler continues if the device does not follow.
+        let mut budget = self.input.capacity() + output.len();
+        self.fill_history(&mut budget);
+        report.produced = self.resampler.pass(output);
+        report.missing = output.len() - report.produced;
         report.queued_input = self.queued();
-        self.fade_in(&mut output[..popped.received]);
+        self.fade_in(&mut output[..report.produced]);
         let seconds = output.len() as f64 / following.sample_rate;
         let error = (report.missing == 0).then_some(excess / following.sample_rate);
         following.clock.update(error, seconds, source_speed);
@@ -343,9 +369,10 @@ impl OutputProcessor {
                     .check
                     .observe(frame, tick, following.clock.offset())
             });
-        if report.missing != 0 || !follows {
-            fade_out(&mut output[..popped.received]);
+        if report.missing != 0 {
+            fade_out(&mut output[..report.produced]);
             self.active = false;
+            self.ran_short = true;
         }
         if follows {
             self.following = Some(following);
@@ -377,11 +404,7 @@ impl OutputProcessor {
         if !self.active {
             self.fill_history(&mut budget);
             let queued = self.queued();
-            let packet = self.publication_frames.min(self.input.capacity());
-            let startup = self
-                .requested_target
-                .max(packet + consumption + self.reserve());
-            if queued < startup {
+            if queued < self.startup(consumption) {
                 return RenderReport {
                     queued_input: queued,
                     priming: true,

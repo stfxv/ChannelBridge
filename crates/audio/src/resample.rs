@@ -241,6 +241,18 @@ impl StreamingResampler {
         count
     }
 
+    /// Hands out the next queued frames unchanged, up to the last one, and returns their number.
+    /// `render` can continue after them without a jump.
+    #[must_use]
+    pub(crate) fn pass(&mut self, output: &mut [StereoFrame]) -> usize {
+        let count = output.len().min(self.queued_input_frames());
+        let start = (self.cursor - self.base) as usize;
+        output[..count].copy_from_slice(&self.history[start..start + count]);
+        self.cursor += count as u64;
+        self.oldest = self.cursor - self.kernel.radius as u64;
+        count
+    }
+
     /// Return the produced prefix. A shortage leaves the unwritten suffix alone;
     /// caller owns silence/fade/diagnostic policy and must not repeat old output.
     #[must_use]
@@ -281,6 +293,28 @@ mod tests {
             .map(|index| signal(index as f64 + 1.0 - kernel.radius as f64))
             .collect();
         kernel.interpolate(fraction, &window)
+    }
+    #[test]
+    fn rendering_continues_where_passing_stopped() {
+        let mut resampler = StreamingResampler::new(1.002, 1_024).expect("valid step and capacity");
+        let tone = |index: usize| {
+            let sample = (index as f32 * 0.05).sin();
+            StereoFrame::new(sample, -sample)
+        };
+        let input: Vec<_> = (0..1_000).map(tone).collect();
+        assert_eq!(resampler.push(&input), input.len());
+        let mut output = vec![StereoFrame::SILENCE; 800];
+        let (passed, rendered) = output.split_at_mut(300);
+        assert_eq!(resampler.pass(passed), 300);
+        assert_eq!(resampler.render(rendered, 1.0), 500);
+        assert_eq!(passed, &input[..300]);
+        for (index, frame) in output.iter().enumerate() {
+            assert!((frame.left - input[index].left).abs() < 0.001, "{index}");
+            assert!((frame.right - input[index].right).abs() < 0.001, "{index}");
+        }
+        // Passing also hands out what the resampler would keep as lookahead.
+        assert_eq!(resampler.pass(&mut output), 200);
+        assert_eq!(output[..200], input[800..]);
     }
     /// A reproducible dense diagnostic; intentionally excluded from fast tests.
     /// Run in release mode and retain the printed extrema and grid definition.
