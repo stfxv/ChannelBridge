@@ -85,7 +85,7 @@ impl OutputProcessor {
         let future_capacity = input
             .capacity()
             .checked_mul(2)?
-            .checked_add(maximum_consumption)?;
+            .checked_add(maximum_consumption + RESERVE_FRAMES)?;
         let resampler = StreamingResampler::with_future_capacity(maximum_step, future_capacity)?;
         if target <= resampler.lookahead_frames() || target > input.capacity() {
             return None;
@@ -306,6 +306,10 @@ impl OutputProcessor {
         source_speed: Option<f64>,
         time: Option<OutputTime>,
     ) -> RenderReport {
+        if !self.active {
+            // A late packet of an old generation must not count as part of the level.
+            self.retire_old_frames();
+        }
         let history = self.resampler.queued_input_frames();
         let queued = self.queued();
         let packet = self.publication_frames as f64;
@@ -322,12 +326,16 @@ impl OutputProcessor {
         let mut excess = level - output.len() as f64 - wanted;
         let mut report = RenderReport::default();
         if !self.active {
+            // The clock can still be fast, because it drained a late burst before a restart. The
+            // queue then starts with what this will take from it, as far as that fits.
+            let room = self.input.capacity() as f64 - output.len() as f64 - packet - wanted;
+            let overrun = (following.clock.overrun() * following.sample_rate).min(room.max(0.0));
             let ready = if self.ran_short {
                 queued >= self.startup(output.len())
             } else {
                 // The level counts on a packet that is overdue. A start does not.
                 let surely = level.min(queued as f64 + packet) - output.len() as f64;
-                queued >= output.len() && surely >= wanted
+                queued >= output.len() && surely >= wanted + overrun
             };
             if !ready {
                 let seconds = output.len() as f64 / following.sample_rate;
@@ -340,12 +348,11 @@ impl OutputProcessor {
                 }
                 return report;
             }
-            self.retire_old_frames();
-            // The first start is at exactly the wanted level. After a shortage, what a late burst
+            // The first start is at exactly that level. After a shortage, what a late burst
             // brought stays queued, so that the next delay of this length passes unheard. The
             // clock drains it slowly.
             if !self.ran_short {
-                let skipped = (excess as usize).min(queued - output.len());
+                let skipped = ((excess - overrun) as usize).min(queued - output.len());
                 self.input.skip(skipped);
                 excess -= skipped as f64;
             }

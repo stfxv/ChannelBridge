@@ -214,6 +214,14 @@ impl ClockFollower {
         self.filtered_error = 0.0;
     }
 
+    /// Seconds of audio that a clock which is still too fast takes from the queue before it runs at
+    /// the source's speed again.
+    #[must_use]
+    pub(crate) fn overrun(&self) -> f64 {
+        let ahead = (self.offset - self.source_offset - self.integrator).max(0.0);
+        ahead * ahead / (2.0 * MAXIMUM_SLEW)
+    }
+
     /// `error` is the queue level above the wanted one, in seconds. Without a queue to hold, the
     /// clock only follows the source. `seconds` is the time since the last call.
     pub(crate) fn update(&mut self, error: Option<f64>, seconds: f64, speed: Option<f64>) {

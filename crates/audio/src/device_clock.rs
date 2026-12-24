@@ -3,7 +3,9 @@
 //! The HAL knows a device's clock only by its zero timestamps, one per period. So the clock is a
 //! chain of segments that meet at period boundaries, each with one speed. A new speed starts at
 //! the next boundary. That boundary is the same in both segments, so a timestamp that the HAL has
-//! already seen never changes. `verification/Clock.lean` proves this.
+//! already seen never changes. `verification/Clock.lean` proves this for a change that takes no
+//! time. A thread that lost the CPU for a whole period between its look at the time and
+//! `SharedClock::publish` would break it. A period lasts 341 ms at 48 kHz and 21 ms at 768 kHz.
 #[cfg(feature = "model-check")]
 use loom::sync::atomic::{AtomicU64, Ordering, fence};
 #[cfg(not(feature = "model-check"))]

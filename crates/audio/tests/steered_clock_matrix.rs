@@ -31,6 +31,12 @@ struct Case {
     stall_every: f64,
     capture_stall: f64,
     output_stall: f64,
+    /// Seconds at which the capture stands still once, and for how long.
+    late: &'static [(f64, f64)],
+    /// The second at which a new generation starts.
+    restart_at: f64,
+    /// The output sees the new generation while a packet of the old one is still on its way.
+    overtaken: bool,
 }
 impl Case {
     /// When a callback that is due at `tick` really runs.
@@ -44,6 +50,18 @@ impl Case {
             tick - since + stall * TICKS
         }
     }
+
+    fn after_late(&self, tick: f64, start: u64) -> f64 {
+        self.late.iter().fold(tick, |tick, &(at, length)| {
+            let from = start as f64 + at * TICKS;
+            let until = from + length * TICKS;
+            if (from..until).contains(&tick) {
+                until
+            } else {
+                tick
+            }
+        })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -51,6 +69,7 @@ struct Outcome {
     produced: usize,
     missing: usize,
     gaps: usize,
+    gaps_after_restart: usize,
     primed_after: f64,
     /// Frames that were not the one after the frame before.
     jumps: usize,
@@ -130,6 +149,8 @@ fn run(case: Case) -> Outcome {
     let mut speed = None;
     let mut last: Option<f32> = None;
     let mut settled = 0;
+    let mut generation = 1;
+    let mut old_packets = usize::from(case.overtaken);
     let mut outcome = Outcome {
         lowest_queue: usize::MAX,
         ..Outcome::default()
@@ -140,11 +161,17 @@ fn run(case: Case) -> Outcome {
         let captured_at =
             start as f64 + (captured + case.packet as u64) as f64 / source_rate * TICKS;
         let next_capture = case.after_stall(captured_at + capture_late, start, case.capture_stall);
+        let next_capture = case.after_late(next_capture, start);
         let due = hal.tick_of(played) + first_output + output_late;
         let next_output = case.after_stall(due, start, case.output_stall);
         let now = next_capture.min(next_output).min(next_control);
         if now > end {
             break;
+        }
+        if generation == 1 && now >= start as f64 + case.restart_at * TICKS {
+            generation = 2;
+            processor.set_generation(generation);
+            (last, settled) = (None, 0);
         }
         if now == next_control {
             let wanted = processor.wanted_offset_ppb().unwrap_or(0);
@@ -166,7 +193,14 @@ fn run(case: Case) -> Outcome {
             let first = captured_at - case.packet as f64 / source_rate * TICKS;
             let _ = estimator.observe(captured, first as u64);
             speed = Some(estimator.speed());
-            assert_eq!(producer.push(&incoming), incoming.len(), "{case:?}");
+            let current = if generation == 2 && old_packets != 0 {
+                old_packets -= 1;
+                1
+            } else {
+                generation
+            };
+            let accepted = producer.push_generation(&incoming, current);
+            assert_eq!(accepted, incoming.len(), "{case:?}");
             producer.stamp(now as u64);
             captured += case.packet as u64;
             capture_late = late();
@@ -181,6 +215,7 @@ fn run(case: Case) -> Outcome {
             outcome.produced += report.produced;
             outcome.missing += report.missing;
             outcome.gaps += usize::from(report.missing != 0);
+            outcome.gaps_after_restart += usize::from(generation == 2 && report.missing != 0);
             if report.priming || report.missing != 0 {
                 last = None;
                 settled = 0;
@@ -233,6 +268,9 @@ const TYPICAL: Case = Case {
     stall_every: 1.0e9,
     capture_stall: 0.0,
     output_stall: 0.0,
+    late: &[],
+    restart_at: f64::MAX,
+    overtaken: false,
 };
 
 /// Runs every case, and returns one line for each that a listener could hear.
@@ -374,4 +412,32 @@ fn late_callbacks_silence_no_more_than_with_the_resampler() {
         }
     }
     assert!(heard > 0, "some delays are longer than the reserve");
+}
+
+/// After a late burst, the clock runs fast to drain the backlog. A restart drops the backlog, but
+/// the clock needs ten seconds to slow down. The queue once started without what this takes from
+/// it. A late packet of the old generation once counted as part of the level.
+#[test]
+fn a_restart_leaves_a_full_reserve() {
+    const LATE: (f64, f64) = (29.0, 0.006);
+    for (packet, block) in [(480, 480), (512, 512), (512, 64), (1024, 128)] {
+        for (late, overtaken) in [
+            (&[(5.0, 0.1), LATE][..], false),
+            (&[(5.0, 0.1), LATE], true),
+            (&[LATE], true),
+        ] {
+            let case = Case {
+                packet,
+                block,
+                seconds: 40.0,
+                late,
+                restart_at: 20.0,
+                overtaken,
+                ..TYPICAL
+            };
+            let outcome = run(case);
+            assert_eq!(outcome.gaps_after_restart, 0, "{case:?}\n{outcome:?}");
+            assert_eq!(outcome.jumps, 0, "{case:?}\n{outcome:?}");
+        }
+    }
 }
