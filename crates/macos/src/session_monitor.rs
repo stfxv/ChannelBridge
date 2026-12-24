@@ -20,6 +20,9 @@ use std::time::Instant;
 
 const SYSTEM: ObjectId = 1;
 const GLOBAL: u32 = hal_abi::fourcc(b"glob");
+/// Turns at the start of a silence that all ask for the permission, because the system may still
+/// give the old answer when it has already silenced the input.
+const ASKING_TURNS: u32 = 10;
 
 /// The calls that leave this process. The CPU budget and the tests replace them.
 pub trait Hal {
@@ -116,7 +119,7 @@ struct Watched {
     properties: Vec<(ObjectId, u32, u32)>,
     fingerprint: Fingerprint,
     requests: Option<OffsetRequests>,
-    silent: bool,
+    silent_turns: u32,
 }
 
 /// What the callbacks have reported by the time of a turn.
@@ -171,7 +174,7 @@ impl<H: Hal> SessionMonitor<H> {
             properties,
             fingerprint: Fingerprint::default(),
             requests: devices.steerable.then(OffsetRequests::default),
-            silent: false,
+            silent_turns: 0,
         });
         self.health.started(now);
     }
@@ -194,7 +197,12 @@ impl<H: Hal> SessionMonitor<H> {
         compare: impl FnOnce() -> Result<bool, String>,
     ) -> Result<(), String> {
         let fell_silent = self.watched.as_mut().is_some_and(|watched| {
-            !std::mem::replace(&mut watched.silent, turn.capture.silent) && turn.capture.silent
+            watched.silent_turns = if turn.capture.silent {
+                watched.silent_turns.saturating_add(1)
+            } else {
+                0
+            };
+            (1..=ASKING_TURNS).contains(&watched.silent_turns)
         });
         let permission = self
             .permission
@@ -408,15 +416,25 @@ mod tests {
         let table = Table::new();
         let mut session = Session::new(&table);
         session.turn(Ok(true)).expect("the permission is granted");
-        table.permission.set(Permission::Denied);
-        session
-            .turn(Ok(true))
-            .expect("no notification, and the input still sounds");
         session.silent = true;
+        for _ in 1..ASKING_TURNS {
+            session.turn(Ok(true)).expect("the old answer still holds");
+        }
+        table.permission.set(Permission::Denied);
         assert_eq!(
             session.turn(Ok(true)),
             Err("microphone permission was revoked".into())
         );
+    }
+
+    #[test]
+    fn a_lost_permission_ends_the_session_within_a_second_without_any_sign() {
+        let table = Table::new();
+        let mut session = Session::new(&table);
+        session.turn(Ok(true)).expect("the permission is granted");
+        table.permission.set(Permission::Denied);
+        let turns = (1..=20).find(|_| session.turn(Ok(true)).is_err());
+        assert_eq!(turns, Some(10));
     }
 
     #[test]

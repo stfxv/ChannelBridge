@@ -54,8 +54,8 @@ pub fn status() -> Permission {
 ///
 /// A question costs a quarter of a millisecond, because another process answers it. The system
 /// posts a notification when a permission changes, and a look at that is a memory read. If a
-/// notification is lost, two things still lead to a question: an input that falls silent, which
-/// is how a missing permission sounds, and the age of the last answer.
+/// notification is lost, two things still lead to a question: an input that just fell silent,
+/// which is how a missing permission sounds, and the age of the last answer.
 pub struct PermissionWatch {
     notification: Option<i32>,
     last: Mutex<Option<(Permission, Instant)>>,
@@ -74,7 +74,7 @@ impl Default for PermissionWatch {
     }
 }
 impl PermissionWatch {
-    const LONGEST_AGE: Duration = Duration::from_secs(2);
+    const LONGEST_AGE: Duration = Duration::from_secs(1);
 
     #[must_use]
     pub fn current(&self) -> Permission {
@@ -233,7 +233,7 @@ mod tests {
         // Registration counts as a first notification.
         assert_eq!(check(0.0, false, Permission::Denied), Permission::Denied);
         let first = asked.get();
-        for seconds in [0.1, 1.0, 1.9] {
+        for seconds in [0.1, 0.5, 0.9] {
             assert_eq!(
                 check(seconds, false, Permission::Authorized),
                 Permission::Denied
@@ -241,10 +241,10 @@ mod tests {
         }
         assert_eq!(asked.get(), first);
         assert_eq!(
-            check(2.0, false, Permission::Authorized),
+            check(1.0, false, Permission::Authorized),
             Permission::Authorized
         );
-        assert_eq!(check(2.1, true, Permission::Denied), Permission::Denied);
+        assert_eq!(check(1.1, true, Permission::Denied), Permission::Denied);
         assert_eq!(asked.get(), first + 2);
     }
 }
