@@ -177,7 +177,7 @@ impl TestSession {
             .ok_or("selected device is unavailable")?;
         let (source, target) = (source.id, target.id);
         let mut prepared = PreparedSession::prepare(source, target, selection, ticks_per_second)?;
-        prepared.output.output_gate = output_gate;
+        prepared.output = prepared.output.with_output_gate(output_gate);
         if prepared.input_rate != prepared.output_rate {
             return Err("virtual rate must follow source before starting preview".into());
         }
@@ -470,7 +470,7 @@ mod tests {
             }],
         };
         let selection =
-            Selection::new(1, 2, Mode::Stereo, false).expect("channels one and two are encodable");
+            Selection::new(1, 2, Mode::Stereo).expect("channels one and two are encodable");
         let mut gaps = Vec::new();
         for (rate, packet) in [
             (48_000, 64),
@@ -568,7 +568,7 @@ mod tests {
             bits_per_channel: 32,
             reserved: 0,
         };
-        let selection = Selection::new(2, 1, Mode::Stereo, false)
+        let selection = Selection::new(2, 1, Mode::Stereo)
             .expect("fixture channel numbers are nonzero and within the selection encoding");
         let output = StreamFormat {
             sample_rate: 96000.0,
@@ -625,7 +625,7 @@ mod tests {
         assert!((outgoing[511][0] + 0.5).abs() < 0.0001);
         assert!((outgoing[511][1] - 0.25).abs() < 0.0001);
         assert_eq!(prepared.output.stats().missing, 0);
-        let missing = Selection::new(3, 1, Mode::Stereo, false)
+        let missing = Selection::new(3, 1, Mode::Stereo)
             .expect("fixture channel numbers are nonzero and within the selection encoding");
         assert!(PreparedSession::from_formats(&[format], &[output], missing, 24000000).is_err());
     }

@@ -244,7 +244,11 @@ pub(super) fn sleep_wake(main: MainThreadMarker) {
 
 fn background_sync_recovers(main: MainThreadMarker) {
     let (release, gate) = std::sync::mpsc::channel();
-    let worker = Worker::spawn(Config::default(), move || {
+    let config = Config {
+        device_uid: "microphone".into(),
+        ..Config::default()
+    };
+    let worker = Worker::spawn(config.clone(), move || {
         gate.recv().expect("release worker");
         Ok(FakeAudio(Arc::default()))
     })
@@ -255,11 +259,21 @@ fn background_sync_recovers(main: MainThreadMarker) {
     let screen = Screen::new(main, None);
     let explicit_action = Screen::new(main, None);
     explicit_action.toggle_mute(&worker);
+    assert_eq!(
+        explicit_action.mute_button.title().to_string(),
+        "ミュート解除"
+    );
+    // A mute does not use the queue, so a full queue cannot refuse it.
+    assert_ne!(
+        explicit_action.status.stringValue().to_string(),
+        "control command queue is full"
+    );
+    explicit_action.toggle_auto_send(&worker);
     screen.sync_permission(&worker);
     release.send(()).expect("release worker");
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        if worker.send(Command::Configure(Config::default())).is_ok() {
+        if worker.send(Command::Configure(config.clone())).is_ok() {
             break;
         }
         assert!(Instant::now() < deadline, "queue did not drain");
@@ -450,16 +464,12 @@ pub(super) fn device_save(main: MainThreadMarker) {
             selected.config
         );
     }
-    let before_mute = worker.snapshot();
     screen.toggle_mute(&worker);
-    let muted =
-        wait(&|snapshot| snapshot.configuration_attempt > before_mute.configuration_attempt);
+    let muted = wait(&|snapshot| {
+        channelbridge_core::storage::load(&destination)
+            .is_ok_and(|saved| saved.muted && saved == snapshot.config)
+    });
     screen.update(&muted);
-    assert!(muted.config.muted);
-    assert_eq!(
-        channelbridge_core::storage::load(&destination).expect("mute config"),
-        muted.config
-    );
     assert_eq!(screen.mute_button.title().to_string(), "ミュート解除");
     let checkbox_frame = screen.auto_send_button.frame();
     let content = screen.window.contentView().expect("preference content");

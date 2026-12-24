@@ -186,7 +186,7 @@ mod tests {
 
     #[test]
     fn capture_preserves_pcm_bits_and_rounds_mix_once() {
-        let selection = Selection::new(1, 2, Mode::Stereo, false)
+        let selection = Selection::new(1, 2, Mode::Stereo)
             .expect("both fixture channels fit the selection encoding");
         let routing = Arc::new(AtomicRouting::new(selection));
         let (meters, _) = meters::meter_bank(2, 48_000).expect("fixture has two channels");
@@ -211,7 +211,7 @@ mod tests {
             .into_iter()
             .enumerate()
         {
-            let selection = Selection::new(1, 2, mode, false).expect("valid fixture selection");
+            let selection = Selection::new(1, 2, mode).expect("valid fixture selection");
             let route = routing
                 .configure(
                     selection, /* sending */ true, /* overview */ false,
@@ -255,7 +255,7 @@ mod tests {
 
     #[test]
     fn capture_accepts_the_last_frame_and_rejects_spans_beyond_it() {
-        let selection = Selection::new(1, 1, Mode::Mono, false).expect("valid fixture selection");
+        let selection = Selection::new(1, 1, Mode::Mono).expect("valid fixture selection");
         let routing = Arc::new(AtomicRouting::new(selection));
         let started = routing
             .configure(
@@ -290,7 +290,7 @@ mod tests {
 
     #[test]
     fn preview_meters_remain_live_and_modes_keep_channels_coherent() {
-        let selection = Selection::new(2, 3, Mode::Stereo, true)
+        let selection = Selection::new(2, 3, Mode::Stereo)
             .expect("fixture channel numbers are nonzero and within the selection encoding");
         let routing = Arc::new(AtomicRouting::new(selection));
         let (meters, reader) = meters::meter_bank(3, 48_000)
@@ -347,7 +347,7 @@ mod tests {
             64
         );
         assert!(audio.iter().all(|f| *f == StereoFrame::new(0.3, -0.6)));
-        let mix = Selection::new(2, 3, Mode::Mix, false)
+        let mix = Selection::new(2, 3, Mode::Mix)
             .expect("fixture channel numbers are nonzero and within the selection encoding");
         let changed = routing
             .configure(mix, /* sending */ true, /* overview */ true)
@@ -390,7 +390,7 @@ mod tests {
     }
     #[test]
     fn missing_channels_do_not_fall_back_and_clock_gaps_retire_audio() {
-        let valid = Selection::new(1, 2, Mode::Mono, false)
+        let valid = Selection::new(1, 2, Mode::Mono)
             .expect("fixture channel numbers are nonzero and within the selection encoding");
         let routing = Arc::new(AtomicRouting::new(valid));
         routing
@@ -436,7 +436,7 @@ mod tests {
         let transferred = consumer.pop_generation(&mut audio, gap.generation);
         assert_eq!(transferred.discarded, 64);
         assert!(audio.iter().all(|f| *f == StereoFrame::new(-0.2, -0.2)));
-        let missing = Selection::new(3, 4, Mode::Stereo, false)
+        let missing = Selection::new(3, 4, Mode::Stereo)
             .expect("fixture channel numbers are nonzero and within the selection encoding");
         routing
             .configure(missing, /* sending */ true, /* overview */ false)

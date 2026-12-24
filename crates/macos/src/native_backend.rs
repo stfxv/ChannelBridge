@@ -141,8 +141,7 @@ fn selection(config: &Config) -> Result<Selection, String> {
         channelbridge_core::Mode::Stereo => Mode::Stereo,
         channelbridge_core::Mode::Mix => Mode::Mix,
     };
-    Selection::new(config.left, config.right, mode, config.muted)
-        .ok_or("invalid input selection".into())
+    Selection::new(config.left, config.right, mode).ok_or("invalid input selection".into())
 }
 #[must_use]
 fn same_format(a: &StreamFormat, b: &StreamFormat) -> bool {

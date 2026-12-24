@@ -143,6 +143,9 @@ discontinuities, and FIFO overflow advance its generation; older FIFO frames
 and interpolation history cannot cross into the new stream. Mute consumes
 audio normally and changes gain over 64 frames, avoiding a stale audio backlog
 on unmute. Input levels remain available before sending and while muted.
+`OutputGate` owns the mute of a running worker. The output callback and the
+displayed snapshot both read it, and `Config.muted` only stores the mute for the
+next launch.
 
 The app writes rendered stereo PCM to the virtual driver's output stream. The
 driver stores it by absolute sample frame and generation in an atomic timeline
