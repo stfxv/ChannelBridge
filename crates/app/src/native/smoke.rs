@@ -92,6 +92,7 @@ pub(super) fn sleep_wake(main: MainThreadMarker) {
             screen: Screen::new(main, None),
             worker,
             permission_monitor: false,
+            always_seen: false,
         },
     );
     let send = |command| {

@@ -1,5 +1,6 @@
 //! Main-thread application lifecycle and selectors. Each change of the worker's snapshot leads to
 //! one refresh. A slow timer looks after what sends no signal.
+use super::cpu_budget;
 use super::power_observer;
 use super::refresh::Refresh;
 use super::screen::Screen;
@@ -30,12 +31,14 @@ pub(super) struct Runtime {
     pub(super) screen: Screen,
     pub(super) worker: channelbridge_core::worker::Worker,
     pub(super) permission_monitor: bool,
+    /// Shows levels in a window that the window server does not show. Only for measurements.
+    pub(super) always_seen: bool,
 }
 pub(super) struct DelegateState {
     _power: Retained<power_observer::PowerObserver>,
     pub(super) runtime: std::cell::RefCell<Option<Runtime>>,
     shutting_down: std::cell::Cell<bool>,
-    ticks: std::cell::Cell<u64>,
+    pub(super) ticks: std::cell::Cell<u64>,
     refresh: Refresh,
 }
 define_class!(
@@ -169,7 +172,9 @@ impl AppDelegate {
         };
         let screen = &runtime.screen;
         // The worker publishes another snapshot when this changes.
-        runtime.worker.set_watched(screen.seen());
+        runtime
+            .worker
+            .set_watched(runtime.always_seen || screen.seen());
         let snapshot = runtime.worker.snapshot();
         if runtime.permission_monitor && !snapshot.finished {
             screen.sync_permission(&runtime.worker);
@@ -222,11 +227,41 @@ impl AppDelegate {
         unsafe { msg_send![super(allocated), init] }
     }
 }
+/// Looks after what sends no signal: a permission whose notification was lost.
+pub(super) fn start_timer(_main: MainThreadMarker, delegate: &AppDelegate) -> Retained<NSTimer> {
+    // SAFETY: matching Objective-C selector implemented above, main-thread
+    // target retained by timer; no userInfo. Only the main run loop owns it.
+    let timer = unsafe {
+        NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
+            1.0,
+            delegate,
+            sel!(refresh:),
+            None,
+            true,
+        )
+    };
+    // Lets the system join this wake-up with others.
+    timer.setTolerance(0.2);
+    // SAFETY: NSRunLoopCommonModes is an immutable framework-owned string constant.
+    let mode = unsafe { NSRunLoopCommonModes };
+    // SAFETY: The marker proves that this is the thread of the main run loop.
+    unsafe {
+        NSRunLoop::mainRunLoop().addTimer_forMode(&timer, mode);
+    }
+    timer
+}
 pub fn run() {
     let main = MainThreadMarker::new().expect("AppKit must start on the main thread");
     let app = NSApplication::sharedApplication(main);
     if std::env::args().any(|argument| argument == "--sleep-wake-smoke") {
         smoke::sleep_wake(main);
+        return;
+    }
+    if let Some(at) = std::env::args().position(|argument| argument == "--cpu-budget") {
+        let mut options = std::env::args().skip(at + 1);
+        let open = options.next().as_deref() == Some("open");
+        let seconds = options.next().and_then(|seconds| seconds.parse().ok());
+        cpu_budget::run(main, open, seconds.unwrap_or(10.0));
         return;
     }
     let menu = NSMenu::initWithTitle(NSMenu::alloc(main), ns_string!(""));
@@ -302,6 +337,7 @@ pub fn run() {
             screen,
             worker,
             permission_monitor: !smoke,
+            always_seen: false,
         },
     );
     if !smoke {
@@ -367,26 +403,7 @@ pub fn run() {
         }
     }
     app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-    // Looks after the permission, whose change may send no signal.
-    // SAFETY: matching Objective-C selector implemented above, main-thread
-    // target retained by timer; no userInfo. Only the main run loop owns it.
-    let timer = unsafe {
-        NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
-            1.0,
-            &delegate,
-            sel!(refresh:),
-            None,
-            true,
-        )
-    };
-    // Lets the system join this wake-up with others.
-    timer.setTolerance(0.2);
-    // SAFETY: NSRunLoopCommonModes is an immutable framework-owned string constant.
-    let mode = unsafe { NSRunLoopCommonModes };
-    // SAFETY: MainThreadMarker above proves this is the timer owning run loop.
-    unsafe {
-        NSRunLoop::mainRunLoop().addTimer_forMode(&timer, mode);
-    }
+    let timer = start_timer(main, &delegate);
     if smoke {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {

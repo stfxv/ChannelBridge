@@ -1,4 +1,5 @@
 mod application;
+mod cpu_budget;
 mod export;
 mod power_observer;
 mod refresh;

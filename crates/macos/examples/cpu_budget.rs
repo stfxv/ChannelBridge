@@ -1,8 +1,11 @@
 //! Measures the CPU share of one callback at its real cadence. No device is opened.
 //!
-//! Usage: `cpu_budget <capture|output|resampled-output|driver|wake> <seconds>`. Prints the share of one core in
-//! percent. The thread has the time-constraint policy of a HAL I/O thread and sleeps between
-//! periods, because a loop without pauses keeps the caches warm and understates the cost.
+//! Usage: `cpu_budget <capture|output|resampled-output|driver|control|permission|wake>
+//! <seconds>`. Prints the share of one core in percent. A callback's thread has the time-constraint policy of a HAL I/O
+//! thread and sleeps between periods, because a loop without pauses keeps the caches warm and
+//! understates the cost. `control` also prints four counts per second, separated by tabs: property
+//! reads, those among them that the driver answers, clock requests and permission requests.
+//! `permission` prints the CPU milliseconds of one permission request instead of a share.
 #[cfg(target_os = "macos")]
 mod budget {
     use channelbridge_audio::capture_processor::CaptureProcessor;
@@ -12,7 +15,14 @@ mod budget {
     use channelbridge_audio::routing::AtomicRouting;
     use channelbridge_audio::routing::Mode;
     use channelbridge_audio::routing::Selection;
+    use channelbridge_contract::ClockOffset;
     use channelbridge_contract::ZERO_TIMESTAMP_PERIOD;
+    use channelbridge_core::CaptureState;
+    use channelbridge_core::Command;
+    use channelbridge_core::Config;
+    use channelbridge_core::controller::Backend;
+    use channelbridge_core::view::DeviceInventory;
+    use channelbridge_core::worker::Worker;
     use channelbridge_driver as _;
     use channelbridge_hal_abi as hal_abi;
     use channelbridge_hal_abi::AudioBuffer;
@@ -28,11 +38,21 @@ mod budget {
     use channelbridge_hal_abi::interface::PLUGIN_TYPE_UUID;
     use channelbridge_macos::buffers::CaptureLayout;
     use channelbridge_macos::capture::CaptureCallback;
+    use channelbridge_macos::devices;
     use channelbridge_macos::output::OutputCallback;
+    use channelbridge_macos::permission::Permission;
+    use channelbridge_macos::session_monitor::Hal;
+    use channelbridge_macos::session_monitor::SessionDevices;
+    use channelbridge_macos::session_monitor::SessionMonitor;
+    use channelbridge_macos::session_monitor::Turn;
     use std::error::Error;
     use std::ffi::c_void;
     use std::hint::black_box;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    use std::time::Instant;
 
     const RATE: u32 = 48_000;
     const FRAMES: usize = 512;
@@ -77,7 +97,7 @@ mod budget {
     }
 
     /// Asks for the same scheduling class that the HAL gives its I/O threads.
-    fn join_realtime_class(period_ticks: f64) -> Result<(), Box<dyn Error>> {
+    fn join_realtime_class(period_ticks: f64) -> Result<(), String> {
         const THREAD_TIME_CONSTRAINT_POLICY: i32 = 2;
         let period = period_ticks as u32;
         let policy = [period, period / 4, period / 2, 1];
@@ -93,7 +113,7 @@ mod budget {
         if status == 0 {
             Ok(())
         } else {
-            Err(format!("thread_policy_set returned {status}").into())
+            Err(format!("thread_policy_set returned {status}"))
         }
     }
 
@@ -103,7 +123,7 @@ mod budget {
         seconds: f64,
         wakes_per_period: u32,
         mut work: impl FnMut(u64, u64),
-    ) -> Result<f64, Box<dyn Error>> {
+    ) -> Result<f64, String> {
         let period =
             FRAMES as f64 / f64::from(RATE) * TICKS_PER_SECOND / f64::from(wakes_per_period);
         join_realtime_class(period)?;
@@ -177,88 +197,269 @@ mod budget {
         Ok(Session { capture, output })
     }
 
-    /// Runs both callbacks, and counts only the one asked for: the other runs on a second thread.
-    fn callback(part: &str, seconds: f64) -> Result<f64, Box<dyn Error>> {
-        let Session { capture, output } = session(part != "resampled-output")?;
-        let capture_side = |seconds: f64| {
-            // The HAL writes each packet to memory before the callback, so its cost is not counted
-            // here. Many packets keep them out of the nearest cache, as after a transfer.
-            let mut packets = vec![vec![0.0_f32; FRAMES * CHANNELS]; 32];
-            for (at, sample) in packets.iter_mut().flatten().enumerate() {
-                *sample = (at as f32 * 0.013).sin() * 0.5;
-            }
-            paced(seconds, 1, |index, due| {
-                let packet = index as usize % packets.len();
-                let samples = &mut packets[packet];
-                let input = AudioBufferList {
-                    count: 1,
-                    buffers: [AudioBuffer {
-                        channels: CHANNELS as u32,
-                        byte_size: (FRAMES * CHANNELS * 4) as u32,
-                        data: samples.as_mut_ptr().cast(),
-                    }],
-                };
-                let time = AudioTimestamp {
-                    sample_time: (index as usize * FRAMES) as f64,
-                    host_time: due,
-                    flags: 3,
-                    ..Default::default()
-                };
-                let current = AudioTimestamp {
-                    host_time: now(),
-                    ..time
-                };
-                // SAFETY: The descriptors name live storage that matches the prepared layout.
-                unsafe { capture.process(&raw const input, &raw const current, &raw const time) };
-            })
-        };
-        let output_side = |seconds: f64| {
-            let mut samples = [[0.0_f32; 2]; FRAMES];
-            paced(seconds, 1, |index, due| {
-                let time = OutputTime {
-                    now_tick: now(),
-                    device: Some((index * FRAMES as u64, due)),
-                };
-                let mut list = AudioBufferList {
-                    count: 1,
-                    buffers: [AudioBuffer {
-                        channels: 2,
-                        byte_size: (FRAMES * 8) as u32,
-                        data: samples.as_mut_ptr().cast(),
-                    }],
-                };
-                // SAFETY: The descriptor names exclusively owned stereo storage.
-                unsafe { output.process(&raw mut list, Some(time)) };
-                black_box(&samples);
-            })
-        };
-        let share = std::thread::scope(|scope| {
-            let (measured, other) = if part == "capture" {
-                (
-                    scope.spawn(|| capture_side(seconds).map_err(|error| error.to_string())),
-                    scope.spawn(|| output_side(seconds).map_err(|error| error.to_string())),
-                )
-            } else {
-                (
-                    scope.spawn(|| output_side(seconds).map_err(|error| error.to_string())),
-                    scope.spawn(|| capture_side(seconds).map_err(|error| error.to_string())),
-                )
+    fn capture_side(capture: &CaptureCallback, seconds: f64) -> Result<f64, String> {
+        // The HAL writes each packet to memory before the callback, so its cost is not counted
+        // here. Many packets keep them out of the nearest cache, as after a transfer.
+        let mut packets = vec![vec![0.0_f32; FRAMES * CHANNELS]; 32];
+        for (at, sample) in packets.iter_mut().flatten().enumerate() {
+            *sample = (at as f32 * 0.013).sin() * 0.5;
+        }
+        paced(seconds, 1, |index, due| {
+            let packet = index as usize % packets.len();
+            let samples = &mut packets[packet];
+            let input = AudioBufferList {
+                count: 1,
+                buffers: [AudioBuffer {
+                    channels: CHANNELS as u32,
+                    byte_size: (FRAMES * CHANNELS * 4) as u32,
+                    data: samples.as_mut_ptr().cast(),
+                }],
             };
-            let share = measured
-                .join()
-                .map_err(|_| "a callback thread panicked")??;
-            other.join().map_err(|_| "a callback thread panicked")??;
-            Ok::<f64, String>(share)
-        })?;
+            let time = AudioTimestamp {
+                sample_time: (index as usize * FRAMES) as f64,
+                host_time: due,
+                flags: 3,
+                ..Default::default()
+            };
+            let current = AudioTimestamp {
+                host_time: now(),
+                ..time
+            };
+            // SAFETY: The descriptors name live storage that matches the prepared layout.
+            unsafe { capture.process(&raw const input, &raw const current, &raw const time) };
+        })
+    }
+
+    fn output_side(output: &OutputCallback, seconds: f64) -> Result<f64, String> {
+        let mut samples = [[0.0_f32; 2]; FRAMES];
+        let mut ahead = 0.0;
+        paced(seconds, 1, |index, due| {
+            // The device does as it is asked. Its frames then come earlier than the nominal ones.
+            let offset = f64::from(output.wanted_offset_ppb().unwrap_or(0)) * 1e-9;
+            ahead += offset * FRAMES as f64 / f64::from(RATE) * TICKS_PER_SECOND;
+            let time = OutputTime {
+                now_tick: now(),
+                device: Some((
+                    index * FRAMES as u64,
+                    due.saturating_add_signed(-ahead as i64),
+                )),
+            };
+            let mut list = AudioBufferList {
+                count: 1,
+                buffers: [AudioBuffer {
+                    channels: 2,
+                    byte_size: (FRAMES * 8) as u32,
+                    data: samples.as_mut_ptr().cast(),
+                }],
+            };
+            // SAFETY: The descriptor names exclusively owned stereo storage.
+            unsafe { output.process(&raw mut list, Some(time)) };
+            black_box(&samples);
+        })
+    }
+
+    /// Runs both callbacks on their own threads, and returns the share of each.
+    fn callbacks(
+        capture: &CaptureCallback,
+        output: &OutputCallback,
+        seconds: f64,
+    ) -> Result<(f64, f64), Box<dyn Error>> {
+        let (captured, rendered) = std::thread::scope(|scope| {
+            let captured = scope.spawn(|| capture_side(capture, seconds));
+            let rendered = scope.spawn(|| output_side(output, seconds));
+            (captured.join(), rendered.join())
+        });
+        let captured = captured.map_err(|_| "the capture thread panicked")??;
+        let rendered = rendered.map_err(|_| "the output thread panicked")??;
         let (capture, output) = (capture.stats(), output.stats());
         if capture.written == 0 || output.rendered_frames == 0 {
             return Err("the callbacks moved no audio".into());
         }
         eprintln!(
-            "written {}, rendered {}, missing {}, correction {:?} ppm",
-            capture.written, output.rendered_frames, output.missing, output.correction_ppm
+            "written {}, overflowed {}, rendered {}, missing {}, waited for {} callbacks, correction {:.0} ppm",
+            capture.written,
+            capture.overflow,
+            output.rendered_frames,
+            output.missing,
+            output.priming_callbacks,
+            output.correction_ppm.unwrap_or_default()
         );
-        Ok(share)
+        Ok((captured, rendered))
+    }
+
+    const SOURCE: u32 = 40;
+    const TARGET: u32 = 50;
+    const STREAM: u32 = 41;
+
+    /// Counts the calls that would leave the process, and answers them at once.
+    #[derive(Default)]
+    struct Calls {
+        reads: AtomicU64,
+        target_reads: AtomicU64,
+        offsets: AtomicU64,
+        permissions: AtomicU64,
+        turns: AtomicU64,
+        cpu_nanoseconds: AtomicU64,
+    }
+    impl Calls {
+        fn now(&self) -> [u64; 6] {
+            [
+                &self.cpu_nanoseconds,
+                &self.reads,
+                &self.target_reads,
+                &self.offsets,
+                &self.permissions,
+                &self.turns,
+            ]
+            .map(|count| count.load(Ordering::Acquire))
+        }
+    }
+    impl Hal for &Calls {
+        fn read(
+            &self,
+            object: u32,
+            _selector: u32,
+            _scope: u32,
+            output: &mut [u64],
+        ) -> Result<usize, devices::Error> {
+            self.reads.fetch_add(1, Ordering::AcqRel);
+            if object == TARGET {
+                self.target_reads.fetch_add(1, Ordering::AcqRel);
+            }
+            // As long as a stream format, the longest value but for the device list.
+            output[..5].fill(u64::from(object));
+            Ok(40)
+        }
+        fn set_clock_offset(&self, _: u32, _: ClockOffset) -> Result<(), devices::Error> {
+            self.offsets.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+        fn permission(&self) -> Permission {
+            self.permissions.fetch_add(1, Ordering::AcqRel);
+            Permission::Authorized
+        }
+    }
+
+    /// Does what the app's backend does in each turn, without a device.
+    struct Control {
+        calls: &'static Calls,
+        monitor: SessionMonitor<&'static Calls>,
+        capture: Arc<CaptureCallback>,
+        output: Arc<OutputCallback>,
+    }
+    impl Backend for Control {
+        type Pending = ();
+        type Session = ();
+        fn devices(&mut self) -> Result<DeviceInventory, String> {
+            Ok(DeviceInventory::default())
+        }
+        fn devices_changed(&mut self) -> bool {
+            self.calls.read(1, 0, 0, &mut [0; 5]).is_err()
+        }
+        fn save(&mut self, _: &Config) -> Result<(), String> {
+            Ok(())
+        }
+        fn negotiate(&mut self, _: &Config) -> Result<(), String> {
+            Ok(())
+        }
+        fn ready(&mut self, _: &()) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn open(&mut self, _: &Config) -> Result<(), String> {
+            let devices = SessionDevices {
+                source: SOURCE,
+                target: TARGET,
+                source_streams: &[STREAM],
+                steerable: true,
+            };
+            self.monitor.opened(&devices, Instant::now());
+            Ok(())
+        }
+        fn healthy(&mut self, _: &(), _: &Config) -> Result<bool, String> {
+            let turns = self.calls.turns.fetch_add(1, Ordering::AcqRel);
+            // Real clocks wander, so the wanted offset changes enough for one request per second.
+            let wander = if turns / 10 % 2 == 0 { 0 } else { 2_000 };
+            let turn = Turn {
+                capture: self.capture.stats(),
+                output: self.output.stats(),
+                wanted_offset_ppb: self.output.wanted_offset_ppb().map(|ppb| ppb + wander),
+                sending: true,
+                now: Instant::now(),
+                now_tick: now(),
+            };
+            self.monitor.turn(&turn, || Ok(true))?;
+            let used = (thread_cpu_seconds() * 1e9) as u64;
+            self.calls.cpu_nanoseconds.store(used, Ordering::Release);
+            Ok(true)
+        }
+        fn route(&mut self, _: &(), _: &Config, _: bool, _: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn close(&mut self, _: ()) -> Result<(), String> {
+            self.monitor.closed();
+            Ok(())
+        }
+    }
+
+    /// Returns the CPU milliseconds that this process spends on one question for the permission. The
+    /// question shows no dialog and opens no device.
+    fn permission(seconds: f64) -> f64 {
+        let questions = (seconds * 10.0).max(1.0) as u32;
+        let _ = channelbridge_macos::permission::status();
+        let before = thread_cpu_seconds();
+        for _ in 0..questions {
+            std::thread::sleep(Duration::from_millis(100));
+            black_box(channelbridge_macos::permission::status());
+        }
+        (thread_cpu_seconds() - before) * 1_000.0 / f64::from(questions)
+    }
+
+    /// Runs the app's control thread while audio flows and no window shows. Prints its share
+    /// without the calls that leave the process, and then these calls per second.
+    fn control(seconds: f64) -> Result<(), Box<dyn Error>> {
+        let calls: &'static Calls = Box::leak(Box::default());
+        let Session { capture, output } = session(/* steers */ true)?;
+        let (capture, output) = (Arc::new(capture), Arc::new(output));
+        let backend = Control {
+            calls,
+            monitor: SessionMonitor::new(calls, Arc::default(), TICKS_PER_SECOND as u64),
+            capture: Arc::clone(&capture),
+            output: Arc::clone(&output),
+        };
+        let config = Config {
+            device_uid: "source".into(),
+            ..Config::default()
+        };
+        let audio = std::thread::spawn(move || {
+            callbacks(&capture, &output, seconds + 2.0).map_err(|error| error.to_string())
+        });
+        let worker = Worker::spawn(config, move || Ok(backend))?;
+        worker.set_watched(false);
+        for command in [Command::PermissionChanged(true), Command::Start] {
+            worker.send(command).map_err(|error| error.to_string())?;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        let (before, started) = (calls.now(), Instant::now());
+        std::thread::sleep(Duration::from_secs_f64(seconds));
+        let (after, elapsed) = (calls.now(), started.elapsed().as_secs_f64());
+        let state = worker.snapshot().state;
+        worker.request_shutdown();
+        worker.join().map_err(|_| "the control thread panicked")?;
+        audio.join().map_err(|_| "a callback thread panicked")??;
+        if state != CaptureState::Sending {
+            return Err(format!("the session ended early: {state:?}").into());
+        }
+        let mut per_second = [0.0; 6];
+        for (rate, (after, before)) in per_second.iter_mut().zip(after.into_iter().zip(before)) {
+            *rate = (after - before) as f64 / elapsed;
+        }
+        let [cpu, reads, target_reads, offsets, permissions, turns] = per_second;
+        eprintln!("{turns:.1} turns per second");
+        println!(
+            "{:.3}\t{reads:.1}\t{target_reads:.1}\t{offsets:.1}\t{permissions:.1}",
+            cpu * 1e-7
+        );
+        Ok(())
     }
 
     unsafe extern "C" fn no_change(_: *const HostInterface, _: u32, _: u64, _: *mut c_void) -> i32 {
@@ -393,7 +594,17 @@ mod budget {
         let part = arguments.next().ok_or("name a part")?;
         let seconds: f64 = arguments.next().ok_or("give the seconds")?.parse()?;
         let share = match part.as_str() {
-            "capture" | "output" | "resampled-output" => callback(&part, seconds)?,
+            "capture" | "output" | "resampled-output" => {
+                let Session { capture, output } = session(part != "resampled-output")?;
+                let (captured, rendered) = callbacks(&capture, &output, seconds)?;
+                if part == "capture" {
+                    captured
+                } else {
+                    rendered
+                }
+            }
+            "control" => return control(seconds),
+            "permission" => permission(seconds),
             "driver" => driver(seconds)?,
             "wake" => paced(seconds, 1, |_, _| {})?,
             _ => return Err("unknown part".into()),
