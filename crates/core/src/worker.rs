@@ -35,6 +35,28 @@ pub struct Snapshot {
     pub devices: Arc<[crate::view::DeviceChoice]>,
     pub device_error: Option<String>,
 }
+impl Snapshot {
+    /// Nothing is known yet, or nothing can be known any more.
+    #[must_use]
+    fn blank(config: Config) -> Self {
+        Self {
+            state: CaptureState::Idle,
+            config,
+            wanted_send: false,
+            error: None,
+            command_error: None,
+            configuration_attempt: 0,
+            finished: false,
+            audio: None,
+            diagnostics: None,
+            retained_io_contexts: 0,
+            driver_diagnostics: None,
+            control_history: Arc::from([]),
+            devices: Arc::from([]),
+            device_error: None,
+        }
+    }
+}
 const MANUAL_PENDING: u8 = 1;
 const MANUAL_START: u8 = 2;
 const STOP_FENCE: u8 = 4;
@@ -305,22 +327,7 @@ impl Worker {
             pending: Arc::new(AtomicU8::new(0)),
             quit: Arc::clone(&quit),
         };
-        let snapshot = Arc::new(Mutex::new(Snapshot {
-            state: CaptureState::Idle,
-            config: config.clone(),
-            wanted_send: false,
-            error: None,
-            command_error: None,
-            configuration_attempt: 0,
-            finished: false,
-            audio: None,
-            diagnostics: None,
-            retained_io_contexts: 0,
-            driver_diagnostics: None,
-            control_history: Arc::from([]),
-            devices: Arc::from([]),
-            device_error: None,
-        }));
+        let snapshot = Arc::new(Mutex::new(Snapshot::blank(config.clone())));
         let shared = Arc::clone(&snapshot);
         let requested = Arc::clone(&intent);
         let exiting = Arc::clone(&quit);
@@ -349,19 +356,11 @@ impl Worker {
                             configuration_attempt != 0 || running_gate.muted() != config.muted;
                         publish(Snapshot {
                             state: CaptureState::Blocked,
-                            config,
-                            wanted_send: false,
                             error: Some(error.clone()),
                             command_error: unsaved.then_some(error),
                             configuration_attempt,
                             finished: true,
-                            audio: None,
-                            diagnostics: None,
-                            retained_io_contexts: 0,
-                            driver_diagnostics: None,
-                            control_history: Arc::from([]),
-                            devices: Arc::from([]),
-                            device_error: None,
+                            ..Snapshot::blank(config)
                         });
                         return;
                     }
@@ -554,19 +553,15 @@ impl Worker {
                 save_mute(&mut controller, running_gate.muted(), &mut mute_error);
                 publish(Snapshot {
                     state: controller.state(),
-                    config: controller.config().clone(),
-                    wanted_send: false,
                     error: shutdown_error.or_else(|| controller.error().map(str::to_owned)),
                     command_error: command_error.or(mute_error),
                     configuration_attempt,
                     finished: true,
-                    audio: None,
-                    diagnostics: None,
                     retained_io_contexts: controller.retained_io_contexts(),
-                    driver_diagnostics: None,
                     control_history: controller.history(),
                     devices,
                     device_error,
+                    ..Snapshot::blank(controller.config().clone())
                 });
             })?;
         Ok(Self {
@@ -658,19 +653,8 @@ impl Worker {
                 self.quit.store(true, Ordering::Release);
                 Snapshot {
                     state: CaptureState::Blocked,
-                    config: self.initial_config.clone(),
-                    wanted_send: false,
                     error: Some("control worker snapshot is unavailable".into()),
-                    command_error: None,
-                    configuration_attempt: 0,
-                    finished: false,
-                    audio: None,
-                    diagnostics: None,
-                    retained_io_contexts: 0,
-                    driver_diagnostics: None,
-                    control_history: Arc::from([]),
-                    devices: Arc::from([]),
-                    device_error: None,
+                    ..Snapshot::blank(self.initial_config.clone())
                 }
             }
         };

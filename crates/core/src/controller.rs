@@ -299,22 +299,25 @@ impl<B: Backend> Controller<B> {
                 }
             }
         }
+        if let Err(error) = self.route() {
+            self.record(
+                None,
+                crate::view::ControlEventKind::RouteFailed,
+                Some(&error),
+            );
+            self.error = Some(error.clone());
+            self.disconnect()?;
+            self.state = CaptureState::Recovering;
+            self.retry_at = 0;
+            return Err(error);
+        }
+        Ok(())
+    }
+    /// Applies the configuration and the send intent to the open session, if there is one.
+    fn route(&mut self) -> Result<(), String> {
         if let Some(session) = self.session.as_ref() {
-            if let Err(error) =
-                self.backend
-                    .route(session, &self.config, self.wanted_send, self.overview)
-            {
-                self.record(
-                    None,
-                    crate::view::ControlEventKind::RouteFailed,
-                    Some(&error),
-                );
-                self.error = Some(error.clone());
-                self.disconnect()?;
-                self.state = CaptureState::Recovering;
-                self.retry_at = 0;
-                return Err(error);
-            }
+            self.backend
+                .route(session, &self.config, self.wanted_send, self.overview)?;
             self.route_pending = false;
             self.state = if self.wanted_send {
                 CaptureState::Sending
@@ -356,21 +359,8 @@ impl<B: Backend> Controller<B> {
             match self.backend.healthy(session, &self.config) {
                 Ok(true) => {
                     if self.route_pending {
-                        self.route_pending = false;
-                        match self.backend.route(
-                            session,
-                            &self.config,
-                            self.wanted_send,
-                            self.overview,
-                        ) {
-                            Ok(()) => {
-                                self.state = if self.wanted_send {
-                                    CaptureState::Sending
-                                } else {
-                                    CaptureState::Previewing
-                                }
-                            }
-                            Err(error) => self.retry(now_ms, error),
+                        if let Err(error) = self.route() {
+                            self.retry(now_ms, error);
                         }
                     }
                     return;
@@ -437,17 +427,10 @@ impl<B: Backend> Controller<B> {
                     }
                     Ok(session) => {
                         self.session = Some(session);
-                        let result = self.backend.route(
-                            self.session.as_ref().expect("opened session"),
-                            &self.config,
-                            self.wanted_send,
-                            self.overview,
-                        );
-                        if let Err(error) = result {
+                        if let Err(error) = self.route() {
                             self.retry(now_ms, error);
                             return;
                         }
-                        self.route_pending = false;
                         self.retry_delay = 1000;
                         self.record(
                             Some(now_ms),
@@ -455,11 +438,6 @@ impl<B: Backend> Controller<B> {
                             None,
                         );
                         self.error = None;
-                        self.state = if self.wanted_send {
-                            CaptureState::Sending
-                        } else {
-                            CaptureState::Previewing
-                        };
                     }
                 }
             }
