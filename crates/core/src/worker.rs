@@ -1762,9 +1762,91 @@ mod tests {
     }
 
     #[test]
+    fn requests_do_not_wait_for_the_next_turn() {
+        let (saves, saved) = mpsc::channel();
+        let backend = CountingBackend(Arc::default(), saves);
+        let config = Config {
+            device_uid: "source".into(),
+            ..Config::default()
+        };
+        let worker = Worker::spawn(config.clone(), move || Ok(backend)).expect("fixture worker");
+        let until = |worker: &Worker, reached: &dyn Fn(&Snapshot) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !reached(&worker.snapshot()) {
+                assert!(Instant::now() < deadline, "the request has an effect");
+                thread::sleep(Duration::from_micros(200));
+            }
+        };
+        // Without a signal, a request is served in a turn. The next request follows at once, so it
+        // waits for a whole turn. A loaded machine can delay some requests, but not half of them.
+        let prompt = |name: &str, serve: &dyn Fn(bool)| {
+            let mut waits = (0..12)
+                .map(|round| {
+                    let asked = Instant::now();
+                    serve(round % 2 == 0);
+                    asked.elapsed()
+                })
+                .collect::<Vec<_>>();
+            waits.sort();
+            assert!(waits[waits.len() / 2] < TURN / 4, "{name}: {waits:?}");
+        };
+        worker
+            .send(Command::PermissionChanged(true))
+            .expect("the queue has room");
+        until(&worker, &|snapshot| {
+            snapshot.state == CaptureState::Previewing
+        });
+        prompt("start and stop", &|start| {
+            let command = if start { Command::Start } else { Command::Stop };
+            worker.send(command).expect("both skip the queue");
+            until(&worker, &|snapshot| snapshot.wanted_send == start);
+        });
+        prompt("configure", &|other| {
+            let right = if other { 3 } else { 2 };
+            let command = Command::Configure(Config {
+                right,
+                ..config.clone()
+            });
+            worker.send(command).expect("the queue has room");
+            until(&worker, &|snapshot| snapshot.config.right == right);
+        });
+        while saved.try_recv().is_ok() {}
+        prompt("mute", &|muted| {
+            worker.set_muted(muted);
+            let stored = saved.recv_timeout(Duration::from_secs(3));
+            assert_eq!(stored, Ok(muted));
+        });
+        prompt("sleep and wake", &|sleep| {
+            let event = if sleep {
+                SystemEvent::Sleep
+            } else {
+                SystemEvent::Wake
+            };
+            worker.system_events().notify(event);
+            until(&worker, &|snapshot| {
+                (snapshot.state == CaptureState::Suspended) == sleep
+            });
+        });
+        prompt("watch", &|watched| {
+            worker.set_watched(!watched);
+            until(&worker, &|snapshot| snapshot.watched != watched);
+        });
+        worker.join().expect("fixture worker shutdown");
+        prompt("shutdown", &|_| {
+            let backend = CountingBackend(Arc::default(), mpsc::channel().0);
+            let worker =
+                Worker::spawn(Config::default(), move || Ok(backend)).expect("fixture worker");
+            // The thread sleeps after its first turn.
+            thread::sleep(Duration::from_millis(5));
+            worker.request_shutdown();
+            until(&worker, &|snapshot| snapshot.finished);
+        });
+    }
+
+    #[test]
     fn a_worker_that_nobody_watches_still_looks_after_the_session_and_reports_only_changes() {
         let calls = Arc::new(Calls::default());
-        let (saves, saved) = mpsc::channel();
+        let (saves, _saved) = mpsc::channel();
         let backend = CountingBackend(Arc::clone(&calls), saves);
         let config = Config {
             device_uid: "source".into(),
@@ -1817,18 +1899,6 @@ mod tests {
             "{reports} reports of new levels"
         );
 
-        // A signal ends the sleep between two turns. A loaded machine can delay some of them.
-        let fastest = (0..20)
-            .map(|_| {
-                let clicked = Instant::now();
-                worker.set_muted(!worker.snapshot().config.muted);
-                saved
-                    .recv_timeout(Duration::from_secs(3))
-                    .expect("each mute is saved");
-                clicked.elapsed()
-            })
-            .min();
-        assert!(fastest < Some(TURN / 4), "{fastest:?}");
         worker.request_shutdown();
         wait(&|snapshot| snapshot.finished);
         worker.join().expect("fixture worker shutdown");
