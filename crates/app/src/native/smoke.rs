@@ -121,11 +121,11 @@ pub(super) fn sleep_wake(main: MainThreadMarker) {
             }
             assert!(
                 Instant::now() < deadline,
-                "{label}: state={:?}, opens={}, closes={}, error={:?}",
-                snapshot.state,
+                "{label}: state={}, opens={}, closes={}, error={}",
+                crate::status_menu::state_text(snapshot.state),
                 lifecycle.opens.load(Ordering::Acquire),
                 lifecycle.closes.load(Ordering::Acquire),
-                snapshot.error,
+                snapshot.error.as_deref().unwrap_or("none"),
             );
             NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.01));
         }

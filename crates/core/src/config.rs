@@ -34,7 +34,10 @@ impl Default for Config {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Has no `Debug` outside tests, so `{error:?}` cannot show a variant name to the user.
+/// Use `?` in a function that returns `Result<_, String>`, or `to_string()`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
 pub enum SelectionError {
     NoDevice,
     InvalidChannel,
@@ -50,6 +53,12 @@ impl std::fmt::Display for SelectionError {
                 "選択したチャンネルがこの入力機器にありません。チャンネルを選び直してください"
             }
         })
+    }
+}
+
+impl From<SelectionError> for String {
+    fn from(error: SelectionError) -> Self {
+        error.to_string()
     }
 }
 
