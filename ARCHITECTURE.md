@@ -37,9 +37,9 @@ One dedicated Rust control worker constructs and owns the native backend and
 `Controller`, including pending rate negotiation and the current session. It
 checks control/session health every 100 ms and refreshes device inventory and
 driver diagnostics every second. Between two turns it sleeps until a signal
-arrives. While no window is on the screen, it leaves out the levels, the
-counters and the driver diagnostics, and lists the devices only after the
-system's list of them changed. The command queue is bounded to 32 entries;
+arrives. It reads the levels and counters five times a second. While no window
+is on the screen, it leaves out these and the driver diagnostics, and lists the
+devices only after the system's list of them changed. The command queue is bounded to 32 entries;
 Start/Stop intent, Quit, and system lifecycle notifications have separate atomic
 paths so a full settings queue cannot prevent stopping or wake recovery. UI
 bursts have a finite drain budget. Coalesced sleep/wake signals preserve the
@@ -116,9 +116,9 @@ input preview remain valid operating states; recovery must not use amplitude as
 an indication that a callback is healthy.
 
 The microphone permission is asked for after the system posts that a permission
-changed, when the selected channels fall silent, and when the last answer is two
-seconds old. A question costs a quarter of a millisecond, because another process
-answers it.
+changed, in each turn of the first second after the selected channels fall silent,
+and when the last answer is one second old. A question costs a quarter of a
+millisecond, because another process answers it.
 
 ## Audio data flow and real-time rules
 
@@ -151,7 +151,9 @@ and starts each time at the nominal rate. Reading the property returns the offse
 If the driver lacks the property, or if the rates differ, the output IOProc adjusts a
 windowed-sinc interpolator instead. The same happens if the time stamps of the
 virtual device show for three seconds that its clock does not follow. The
-interpolator then continues from the same history, without a gap. The provisional
+interpolator then continues from the same history, without a gap. The exported
+diagnostics show which way plays: with a steered clock, `output_copied_frames` grows
+as fast as `output_rendered_frames`. The provisional
 input target is 16 ms, with a minimum of 256 frames; this does not establish
 the total physical-to-receiver latency. Each FIFO publication carries its offered
 capture packet length alongside its samples and generation. The output keeps the

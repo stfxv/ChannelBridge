@@ -14,8 +14,11 @@ cd "$CHANNELBRIDGE_ROOT"
 seconds="${1:-5}"
 runs="${2:-3}"
 
-# Costs of calls that this script must not make, from live measurements of commit 65bb8f8 on an
-# M2 Max with macOS 27.3.1. RATIONALE.md shows how they follow from the measurements.
+# Costs of calls that this script must not make. They are estimates from live measurements of commit
+# 65bb8f8 on an M2 Max with macOS 27.3.1. Its control thread used 1.5 % for about 1000 property
+# calls and 10 permission requests a second. Its capture thread used 0.16 %, of which the callback
+# needs 0.09 %. The driver's process used 1.4 % more than idle, for the audio work and about 220
+# more property calls a second, and nobody has measured how that divides.
 app_us_per_hal_call=14      # The app's side of one property read or write, on a performance core.
 driver_us_per_hal_call=50   # The driver's side of it. An estimate, between 20 and 65.
 driver_host_percent=0.35    # The system's own work in the driver's process while audio runs.
