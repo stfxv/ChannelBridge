@@ -1,10 +1,11 @@
 //! Measures the CPU share of one callback at its real cadence. No device is opened.
 //!
-//! Usage: `cpu_budget <capture|output|resampled-output|driver|control|permission|wake>
-//! <seconds>`. Prints the share of one core in percent. A callback's thread has the time-constraint policy of a HAL I/O
-//! thread and sleeps between periods, because a loop without pauses keeps the caches warm and
-//! understates the cost. `control` also prints four counts per second, separated by tabs: property
-//! reads, those among them that the driver answers, clock requests and permission requests.
+//! Usage: `cpu_budget <capture|output|resampled-output|driver|control-closed|control-open|
+//! permission|wake> <seconds>`. Prints the share of one core in percent. A callback's thread has the
+//! time-constraint policy of a HAL I/O thread and sleeps between periods, because a loop without
+//! pauses keeps the caches warm and understates the cost. The two control parts, for a closed and
+//! an open window, also print four counts per second, separated by tabs: property reads, those
+//! among them that the driver answers, clock requests and permission requests.
 //! `permission` prints the CPU milliseconds of one permission request instead of a share.
 #[cfg(target_os = "macos")]
 mod budget {
@@ -351,10 +352,18 @@ mod budget {
         type Pending = ();
         type Session = ();
         fn devices(&mut self) -> Result<DeviceInventory, String> {
+            self.monitor.inventory_begins();
+            // About as many reads as the app needs for seven other devices and its own.
+            for object in [TARGET, 1, 1, 1, 1, 1, 1, 1] {
+                for _ in 0..12 {
+                    let _ = self.calls.read(object, 0, 0, &mut [0; 5]);
+                }
+            }
+            self.monitor.inventory_complete();
             Ok(DeviceInventory::default())
         }
         fn devices_changed(&mut self) -> bool {
-            self.calls.read(1, 0, 0, &mut [0; 5]).is_err()
+            self.monitor.inventory_outdated()
         }
         fn save(&mut self, _: &Config) -> Result<(), String> {
             Ok(())
@@ -414,9 +423,9 @@ mod budget {
         (thread_cpu_seconds() - before) * 1_000.0 / f64::from(questions)
     }
 
-    /// Runs the app's control thread while audio flows and no window shows. Prints its share
-    /// without the calls that leave the process, and then these calls per second.
-    fn control(seconds: f64) -> Result<(), Box<dyn Error>> {
+    /// Runs the app's control thread while audio flows. Prints its share without the calls that
+    /// leave the process, and then these calls per second.
+    fn control(seconds: f64, window_open: bool) -> Result<(), Box<dyn Error>> {
         let calls: &'static Calls = Box::leak(Box::default());
         let Session { capture, output } = session(/* steers */ true)?;
         let (capture, output) = (Arc::new(capture), Arc::new(output));
@@ -431,14 +440,15 @@ mod budget {
             ..Config::default()
         };
         let audio = std::thread::spawn(move || {
-            callbacks(&capture, &output, seconds + 2.0).map_err(|error| error.to_string())
+            callbacks(&capture, &output, seconds + 4.0).map_err(|error| error.to_string())
         });
         let worker = Worker::spawn(config, move || Ok(backend))?;
-        worker.set_watched(false);
+        worker.set_watched(window_open);
         for command in [Command::PermissionChanged(true), Command::Start] {
             worker.send(command).map_err(|error| error.to_string())?;
         }
-        std::thread::sleep(Duration::from_secs(1));
+        // A session that has just opened leads to one more inventory within a second.
+        std::thread::sleep(Duration::from_millis(2_500));
         let (before, started) = (calls.now(), Instant::now());
         std::thread::sleep(Duration::from_secs_f64(seconds));
         let (after, elapsed) = (calls.now(), started.elapsed().as_secs_f64());
@@ -603,7 +613,8 @@ mod budget {
                     rendered
                 }
             }
-            "control" => return control(seconds),
+            "control-closed" => return control(seconds, /* window_open */ false),
+            "control-open" => return control(seconds, /* window_open */ true),
             "permission" => permission(seconds),
             "driver" => driver(seconds)?,
             "wake" => paced(seconds, 1, |_, _| {})?,
