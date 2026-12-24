@@ -1673,6 +1673,8 @@ mod tests {
         inventories: AtomicUsize,
         turns: AtomicUsize,
         devices_changed: AtomicBool,
+        /// The turn that finds the device lost. Zero stands for none.
+        lost_at: usize,
     }
     struct CountingBackend(Arc<Calls>, mpsc::Sender<bool>);
     impl Backend for CountingBackend {
@@ -1705,7 +1707,10 @@ mod tests {
             Ok(())
         }
         fn healthy(&mut self, _: &(), _: &Config) -> Result<bool, String> {
-            self.0.turns.fetch_add(1, Ordering::AcqRel);
+            let turn = self.0.turns.fetch_add(1, Ordering::AcqRel) + 1;
+            if turn == self.0.lost_at {
+                return Err("the device is gone".into());
+            }
             Ok(true)
         }
         fn route(&mut self, _: &(), _: &Config, _: bool, _: bool) -> Result<(), String> {
@@ -1713,6 +1718,46 @@ mod tests {
         }
         fn close(&mut self, _: ()) -> Result<(), String> {
             Ok(())
+        }
+    }
+
+    #[test]
+    fn levels_disappear_together_with_their_session() {
+        // Only one of two turns in a row reads the levels.
+        for lost_at in [3, 4] {
+            let calls = Calls {
+                lost_at,
+                ..Calls::default()
+            };
+            let (saves, _saved) = mpsc::channel();
+            let backend = CountingBackend(Arc::new(calls), saves);
+            let config = Config {
+                device_uid: "source".into(),
+                ..Config::default()
+            };
+            let worker = Worker::spawn(config, move || Ok(backend)).expect("fixture worker");
+            let (changed, changes) = mpsc::channel();
+            worker.observe(move || {
+                let _ = changed.send(());
+            });
+            worker
+                .send(Command::PermissionChanged(true))
+                .expect("the queue has room");
+            worker.send(Command::Start).expect("start skips the queue");
+            let mut shown = false;
+            loop {
+                changes
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("the worker reports each change");
+                let snapshot = worker.snapshot();
+                if snapshot.state == CaptureState::Sending {
+                    shown |= snapshot.diagnostics.is_some();
+                } else if shown {
+                    assert_eq!(snapshot.diagnostics, None, "lost at turn {lost_at}");
+                    break;
+                }
+            }
+            worker.join().expect("fixture worker shutdown");
         }
     }
 
