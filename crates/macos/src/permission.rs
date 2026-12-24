@@ -74,7 +74,8 @@ impl Default for PermissionWatch {
     }
 }
 impl PermissionWatch {
-    const LONGEST_AGE: Duration = Duration::from_secs(1);
+    /// Less than a second, so that a caller which looks once a second asks each time.
+    const LONGEST_AGE: Duration = Duration::from_millis(750);
 
     #[must_use]
     pub fn current(&self) -> Permission {
@@ -233,7 +234,7 @@ mod tests {
         // Registration counts as a first notification.
         assert_eq!(check(0.0, false, Permission::Denied), Permission::Denied);
         let first = asked.get();
-        for seconds in [0.1, 0.5, 0.9] {
+        for seconds in [0.1, 0.5, 0.7] {
             assert_eq!(
                 check(seconds, false, Permission::Authorized),
                 Permission::Denied
@@ -241,10 +242,10 @@ mod tests {
         }
         assert_eq!(asked.get(), first);
         assert_eq!(
-            check(1.0, false, Permission::Authorized),
+            check(0.8, false, Permission::Authorized),
             Permission::Authorized
         );
-        assert_eq!(check(1.1, true, Permission::Denied), Permission::Denied);
+        assert_eq!(check(0.9, true, Permission::Denied), Permission::Denied);
         assert_eq!(asked.get(), first + 2);
     }
 }
