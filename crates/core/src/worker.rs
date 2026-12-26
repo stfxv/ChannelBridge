@@ -5,6 +5,8 @@ use crate::Config;
 use crate::SystemEvent;
 use crate::controller::Backend;
 use crate::controller::Controller;
+use crate::lamp::Lamp;
+use crate::view::AudioView;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -61,13 +63,54 @@ impl Snapshot {
             device_error: None,
         }
     }
+    /// What the windows and the menu show of this snapshot. They show a lamp for a level and at most a
+    /// warning for the counters. The rest differs at nearly every look and goes only into the exported
+    /// report, which reads the newest snapshot itself.
+    #[must_use]
+    fn shown(&self) -> impl PartialEq + '_ {
+        // Names every field, so that a new one does not compile until someone decides about it.
+        let Self {
+            state,
+            config,
+            wanted_send,
+            error,
+            command_error,
+            configuration_attempt,
+            finished,
+            watched,
+            audio,
+            diagnostics,
+            retained_io_contexts: _,
+            driver_diagnostics: _,
+            control_history: _,
+            devices,
+            device_error,
+        } = self;
+        let audio = audio.as_ref().map(|audio| {
+            let AudioView {
+                physical_inputs: _,
+                virtual_rate,
+                virtual_bits,
+                levels,
+            } = audio;
+            let lamps = levels.iter().map(|level| (level.channel, Lamp::of(level)));
+            (virtual_rate, virtual_bits, lamps.collect::<Vec<_>>())
+        });
+        let warned = diagnostics
+            .as_ref()
+            .is_some_and(|counters| counters.source_beyond_correction);
+        (
+            (state, config, wanted_send, finished, watched),
+            (error, command_error, configuration_attempt),
+            (devices, device_error, audio, warned),
+        )
+    }
 }
 /// The time between two looks at an open session. Commands and events do not wait for it.
 const TURN: Duration = Duration::from_millis(100);
 const INVENTORY_INTERVAL: Duration = Duration::from_secs(1);
-/// While someone watches, one turn in this many reads the levels and counters. They show as
-/// numbers, and each new number costs the window a layout and a drawing. The held peak shows what
-/// falls between two reads.
+/// While someone watches, one turn in this many reads the levels and counters. A lamp lights at most
+/// that much later. The held peak has what falls between two reads.
 const LEVEL_TURNS: u64 = 2;
 
 const MANUAL_PENDING: u8 = 1;
@@ -389,11 +432,12 @@ impl Worker {
                     completion: thread_completion,
                     observer: Arc::clone(&changed),
                 };
+                let store = |value: Snapshot| match shared.lock() {
+                    Ok(mut snapshot) => *snapshot = value,
+                    Err(_) => exiting.store(true, Ordering::Release),
+                };
                 let publish = |value: Snapshot| {
-                    match shared.lock() {
-                        Ok(mut snapshot) => *snapshot = value,
-                        Err(_) => exiting.store(true, Ordering::Release),
-                    }
+                    store(value);
                     notify(&changed);
                 };
                 let mut backend = match factory() {
@@ -607,7 +651,13 @@ impl Worker {
                         device_error: device_error.clone(),
                     };
                     if published.as_ref() != Some(&current) {
-                        publish(current.clone());
+                        let visible = published
+                            .as_ref()
+                            .is_none_or(|last| last.shown() != current.shown());
+                        store(current.clone());
+                        if visible {
+                            notify(&changed);
+                        }
                         published = Some(current);
                     }
                 }
@@ -712,8 +762,9 @@ impl Worker {
             self.wake.notify();
         }
     }
-    /// Calls `observer` on the control thread after each change of the snapshot. It must return
-    /// quickly. Only the first observer counts.
+    /// Calls `observer` on the control thread after each change of the snapshot that a window or the
+    /// menu shows. New levels and counters that look the same are only stored, for the exported
+    /// report. The observer must return quickly. Only the first one counts.
     pub fn observe(&self, observer: impl Fn() + Send + Sync + 'static) {
         if self.observer.set(Box::new(observer)).is_ok() {
             // The snapshot may have changed before.
@@ -1675,6 +1726,7 @@ mod tests {
         devices_changed: AtomicBool,
         /// The turn that finds the device lost. Zero stands for none.
         lost_at: usize,
+        clipped: AtomicBool,
     }
     struct CountingBackend(Arc<Calls>, mpsc::Sender<bool>);
     impl Backend for CountingBackend {
@@ -1686,6 +1738,22 @@ mod tests {
         fn devices(&mut self) -> Result<crate::view::DeviceInventory, String> {
             self.0.inventories.fetch_add(1, Ordering::AcqRel);
             Ok(crate::view::DeviceInventory::default())
+        }
+        fn audio_view(&self, _: &(), _: &Config, _: bool) -> Option<AudioView> {
+            // The numbers of a voice differ in every turn.
+            let quieter = self.0.turns.load(Ordering::Acquire) as f32 / 100.0;
+            let clipped = self.0.clipped.load(Ordering::Acquire);
+            Some(AudioView {
+                physical_inputs: Vec::new(),
+                virtual_rate: 48_000,
+                virtual_bits: 32,
+                levels: vec![crate::view::InputLevel {
+                    channel: 1,
+                    fresh: true,
+                    current_dbfs: Some(-30.0 - quieter),
+                    held_dbfs: Some(if clipped { 0.0 } else { -20.0 - quieter }),
+                }],
+            })
         }
         fn diagnostics(&self, _: &()) -> Option<crate::view::AudioDiagnostics> {
             // A running stream counts on, so every turn has another value.
@@ -1759,6 +1827,53 @@ mod tests {
             }
             worker.join().expect("fixture worker shutdown");
         }
+    }
+
+    #[test]
+    fn the_windows_show_every_change_but_that_of_a_number() {
+        let level = |channel, held| crate::view::InputLevel {
+            channel,
+            fresh: true,
+            current_dbfs: Some(held),
+            held_dbfs: Some(held),
+        };
+        let shown = Snapshot {
+            audio: Some(AudioView {
+                physical_inputs: Vec::new(),
+                virtual_rate: 48_000,
+                virtual_bits: 32,
+                levels: vec![level(1, -20.0), level(2, -20.0)],
+            }),
+            diagnostics: Some(crate::view::AudioDiagnostics::default()),
+            ..Snapshot::blank(Config::default())
+        };
+        let differs = |change: &dyn Fn(&mut Snapshot)| {
+            let mut other = shown.clone();
+            change(&mut other);
+            assert_ne!(other, shown, "each case changes something");
+            shown.shown() != other.shown()
+        };
+        fn audio(snapshot: &mut Snapshot) -> &mut AudioView {
+            snapshot.audio.as_mut().expect("the fixture has levels")
+        }
+        fn counters(snapshot: &mut Snapshot) -> &mut crate::view::AudioDiagnostics {
+            let counters = snapshot.diagnostics.as_mut();
+            counters.expect("the fixture has counters")
+        }
+        assert!(!differs(&|other| audio(other).levels[0] = level(1, -30.0)));
+        assert!(!differs(&|other| counters(other).capture_callbacks = 7));
+        assert!(!differs(&|other| other.retained_io_contexts = 7));
+        assert!(differs(&|other| audio(other).levels[0] = level(1, -50.0)));
+        assert!(differs(&|other| audio(other).levels[1].fresh = false));
+        assert!(differs(&|other| audio(other).levels.swap(0, 1)));
+        assert!(differs(&|other| audio(other).virtual_rate = 44_100));
+        assert!(differs(&|other| other.audio = None));
+        assert!(differs(
+            &|other| counters(other).source_beyond_correction = true
+        ));
+        assert!(differs(&|other| other.config.left = 7));
+        assert!(differs(&|other| other.device_error = Some("partial".into())));
+        assert!(differs(&|other| other.watched = false));
     }
 
     #[test]
@@ -1892,12 +2007,14 @@ mod tests {
         worker.set_watched(true);
         wait(&|snapshot| snapshot.watched && snapshot.diagnostics.is_some());
         while changes.try_recv().is_ok() {}
+        let before = worker.snapshot();
         thread::sleep(10 * TURN);
-        let reports = changes.try_iter().count();
-        assert!(
-            (1..=6).contains(&reports),
-            "{reports} reports of new levels"
-        );
+        let after = worker.snapshot();
+        assert_ne!(after.audio, before.audio);
+        assert_ne!(after.diagnostics, before.diagnostics);
+        assert!(changes.try_recv().is_err(), "the windows look the same");
+        calls.clipped.store(true, Ordering::Release);
+        wait(&|snapshot| Lamp::of_channel(snapshot.audio.as_ref(), 1) == Lamp::Clipped);
 
         worker.request_shutdown();
         wait(&|snapshot| snapshot.finished);

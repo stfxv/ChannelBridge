@@ -1,7 +1,11 @@
-//! Read-only input meters: dry input levels do not depend on sending or mute.
+//! Read-only lamps of the chosen inputs. They do not depend on sending or mute.
 use crate::controls::show_text;
+use crate::lamps;
+use crate::lamps::InputLamp;
+use crate::lamps::LampImages;
 use channelbridge_core::Config;
 use channelbridge_core::Mode;
+use channelbridge_core::lamp::Lamp;
 use channelbridge_core::view::AudioView;
 use channelbridge_core::view::InputLevel;
 use objc2::MainThreadMarker;
@@ -10,32 +14,40 @@ use objc2_app_kit::{NSTextField, NSView};
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
 pub struct InputMeters {
-    left: Retained<NSTextField>,
-    right: Retained<NSTextField>,
+    images: LampImages,
+    left: InputLamp,
+    right: InputLamp,
     virtual_format: Retained<NSTextField>,
 }
 impl InputMeters {
     pub fn new(main: MainThreadMarker, view: &NSView) -> Self {
-        let label = |y| {
-            let label = NSTextField::labelWithString(&NSString::from_str("—"), main);
-            label.setFrame(NSRect::new(NSPoint::new(20.0, y), NSSize::new(340.0, 20.0)));
-            view.addSubview(&label);
-            label
-        };
+        let images = LampImages::new();
+        // Each lamp stands below the menu that chooses its input.
+        let left = InputLamp::new(main, view, NSPoint::new(20.0, 107.0));
+        let right = InputLamp::new(main, view, NSPoint::new(200.0, 107.0));
+        lamps::add_legend(main, view, &images, NSPoint::new(20.0, 82.0));
+        let virtual_format = NSTextField::labelWithString(&NSString::from_str("—"), main);
+        virtual_format.setFrame(NSRect::new(
+            NSPoint::new(20.0, 55.0),
+            NSSize::new(340.0, 20.0),
+        ));
+        view.addSubview(&virtual_format);
         Self {
-            left: label(105.0),
-            right: label(80.0),
-            virtual_format: label(55.0),
+            images,
+            left,
+            right,
+            virtual_format,
         }
     }
     pub fn update(&self, config: &Config, audio: Option<&AudioView>) {
-        show_text(&self.left, &channel_text(config.left, audio));
+        let show = |lamp: &InputLamp, channel| {
+            lamp.show(&self.images, channel, Lamp::of_channel(audio, channel));
+        };
+        show(&self.left, config.left);
         let hidden = config.mode == Mode::Mono || config.left == config.right;
-        if self.right.isHidden() != hidden {
-            self.right.setHidden(hidden);
-        }
+        self.right.set_hidden(hidden);
         if !hidden {
-            show_text(&self.right, &channel_text(config.right, audio));
+            show(&self.right, config.right);
         }
         let format = audio.map_or_else(
             || "仮想マイク: 未接続".into(),
@@ -65,13 +77,19 @@ impl InputMeters {
                 channel: 9,
                 fresh: true,
                 current_dbfs: Some(-12.0),
-                held_dbfs: Some(-6.0),
+                held_dbfs: None,
             }],
         };
-        self.update(&config, Some(&audio));
-        assert!(self.left.stringValue().to_string().contains("-12.0 dBFS"));
-        assert!(self.right.stringValue().to_string().contains("未取得"));
-        assert!(!self.right.isHidden());
+        for (held, lamp) in [
+            (None, Lamp::Quiet),
+            (Some(-20.0), Lamp::Voice),
+            (Some(0.0), Lamp::Clipped),
+        ] {
+            audio.levels[0].held_dbfs = held;
+            self.update(&config, Some(&audio));
+            self.left.smoke(&self.images, 9, lamp);
+            self.right.smoke(&self.images, 16, Lamp::NoData);
+        }
         assert!(
             self.virtual_format
                 .stringValue()
@@ -86,55 +104,7 @@ impl InputMeters {
             },
             Some(&audio),
         );
-        assert!(self.left.stringValue().to_string().contains("未取得"));
-        assert!(self.right.isHidden());
-    }
-}
-#[must_use]
-fn decibels(value: Option<f32>) -> String {
-    value
-        .filter(|value| value.is_finite())
-        .map_or_else(|| "−∞".into(), |value| format!("{value:.1}"))
-}
-#[must_use]
-pub(crate) fn channel_text(channel: u32, audio: Option<&AudioView>) -> String {
-    match audio.and_then(|audio| audio.levels.iter().find(|level| level.channel == channel)) {
-        Some(InputLevel {
-            fresh: true,
-            current_dbfs,
-            held_dbfs,
-            ..
-        }) => format!(
-            "Ch {channel}: {} dBFS · ピーク {} dBFS",
-            decibels(*current_dbfs),
-            decibels(*held_dbfs)
-        ),
-        _ => format!("Ch {channel}: 入力レベル未取得"),
-    }
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn missing_silent_stale_and_zero_dbfs_levels_are_distinct() {
-        let mut audio = AudioView {
-            physical_inputs: vec![],
-            virtual_rate: 48000,
-            virtual_bits: 32,
-            levels: vec![InputLevel {
-                channel: 9,
-                fresh: true,
-                current_dbfs: None,
-                held_dbfs: Some(-6.0),
-            }],
-        };
-        assert!(super::channel_text(9, Some(&audio)).contains("−∞ dBFS"));
-        assert!(super::channel_text(9, Some(&audio)).contains("ピーク -6.0"));
-        assert!(super::channel_text(16, Some(&audio)).contains("未取得"));
-        assert!(super::channel_text(9, None).contains("未取得"));
-        audio.levels[0].current_dbfs = Some(0.0);
-        assert!(super::channel_text(9, Some(&audio)).contains("0.0 dBFS"));
-        audio.levels[0].fresh = false;
-        assert!(super::channel_text(9, Some(&audio)).contains("未取得"));
+        self.left.smoke(&self.images, 9, Lamp::NoData);
+        assert!(self.right.is_hidden());
     }
 }

@@ -1,18 +1,30 @@
-//! A bounded, scrollable dry-input meter list, updated only while visible.
+//! Lamps of all inputs in a bounded, scrollable grid, updated only while visible.
+use crate::lamps;
+use crate::lamps::InputLamp;
+use crate::lamps::LampImages;
+use channelbridge_core::lamp::Lamp;
+use channelbridge_core::view::AudioView;
+use channelbridge_core::view::InputLevel;
 use channelbridge_core::worker::Snapshot;
 use objc2::MainThreadMarker;
 use objc2::MainThreadOnly;
 use objc2::rc::Retained;
-use objc2_app_kit::{
-    NSBackingStoreType, NSScrollView, NSTextField, NSView, NSWindow, NSWindowStyleMask,
-};
+use objc2_app_kit::{NSBackingStoreType, NSScrollView, NSView, NSWindow, NSWindowStyleMask};
 use objc2_foundation::{NSPoint, NSRect, NSSize, ns_string};
 use std::cell::RefCell;
+
+/// Interfaces have their inputs in groups of eight, so each group fills two rows.
+const COLUMNS: usize = 4;
+/// So low that the 64 inputs of a MADI cable fit into `VISIBLE_HEIGHT`.
+const CELL: NSSize = NSSize::new(85.0, 23.0);
+/// The part of the grid that shows without scrolling.
+const VISIBLE_HEIGHT: f64 = 375.0;
 
 pub struct Overview {
     pub window: Retained<NSWindow>,
     document: Retained<NSView>,
-    rows: RefCell<Vec<Retained<NSTextField>>>,
+    images: LampImages,
+    lamps: RefCell<Vec<InputLamp>>,
 }
 impl Overview {
     pub fn new(main: MainThreadMarker) -> Self {
@@ -36,22 +48,23 @@ impl Overview {
         window.setTitle(ns_string!("入力レベル一覧"));
         let scroll = NSScrollView::initWithFrame(
             NSScrollView::alloc(main),
-            NSRect::new(NSPoint::new(20.0, 20.0), NSSize::new(360.0, 400.0)),
+            NSRect::new(NSPoint::new(20.0, 45.0), NSSize::new(360.0, VISIBLE_HEIGHT)),
         );
         scroll.setHasVerticalScroller(true);
         let document = NSView::initWithFrame(
             NSView::alloc(main),
-            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(340.0, 400.0)),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(340.0, VISIBLE_HEIGHT)),
         );
         scroll.setDocumentView(Some(&document));
-        window
-            .contentView()
-            .expect("overview content")
-            .addSubview(&scroll);
+        let content = window.contentView().expect("overview content");
+        content.addSubview(&scroll);
+        let images = LampImages::new();
+        lamps::add_legend(main, &content, &images, NSPoint::new(20.0, 14.0));
         Self {
             window,
             document,
-            rows: Default::default(),
+            images,
+            lamps: Default::default(),
         }
     }
     pub fn update(&self, main: MainThreadMarker, snapshot: &Snapshot) {
@@ -60,43 +73,59 @@ impl Overview {
             .iter()
             .find(|device| device.uid == snapshot.config.device_uid)
             .map_or(0, |device| device.channels.min(512) as usize);
-        let mut rows = self.rows.borrow_mut();
-        if rows.len() != count {
-            for row in rows.drain(..) {
-                row.removeFromSuperview();
+        let mut lamps = self.lamps.borrow_mut();
+        if lamps.len() != count {
+            for lamp in lamps.drain(..) {
+                lamp.remove();
             }
-            let height = (count as f64 * 25.0).max(400.0);
+            let rows = count.div_ceil(COLUMNS);
+            let height = (rows as f64 * CELL.height).max(VISIBLE_HEIGHT);
             self.document.setFrameSize(NSSize::new(340.0, height));
             for index in 0..count {
-                let label = NSTextField::labelWithString(ns_string!("—"), main);
-                label.setFrame(NSRect::new(
-                    NSPoint::new(0.0, height - (index + 1) as f64 * 25.0),
-                    NSSize::new(340.0, 23.0),
-                ));
-                self.document.addSubview(&label);
-                rows.push(label);
+                let origin = NSPoint::new(
+                    (index % COLUMNS) as f64 * CELL.width,
+                    height - (index / COLUMNS + 1) as f64 * CELL.height,
+                );
+                lamps.push(InputLamp::new(main, &self.document, origin));
             }
-            if let Some(first) = rows.first() {
-                self.document.scrollRectToVisible(first.frame());
-            }
+            let first_row = NSPoint::new(0.0, height - CELL.height);
+            self.document
+                .scrollRectToVisible(NSRect::new(first_row, CELL));
         }
-        let indexed_rows = rows.iter().enumerate();
-        for (index, row) in indexed_rows {
-            let text = crate::input_meters::channel_text(index as u32 + 1, snapshot.audio.as_ref());
-            crate::controls::show_text(row, &text);
+        for (lamp, channel) in lamps.iter().zip(1..) {
+            let state = Lamp::of_channel(snapshot.audio.as_ref(), channel);
+            lamp.show(&self.images, channel, state);
         }
     }
     pub fn smoke(&self, main: MainThreadMarker, snapshot: &Snapshot) {
         self.update(main, snapshot);
         assert!(!self.window.isVisible());
-        assert!(self.rows.borrow().len() <= 512);
+        assert!(self.lamps.borrow().len() <= 512);
         let mut missing = snapshot.clone();
         missing.config.device_uid = "missing-overview-source".into();
         self.update(main, &missing);
-        assert!(self.rows.borrow().is_empty());
-        self.update(main, snapshot);
-        if let Some(first) = self.rows.borrow().first() {
-            assert!(first.stringValue().to_string().starts_with("Ch 1:"));
+        assert!(self.lamps.borrow().is_empty());
+        assert_eq!(self.document.subviews().len(), 0);
+        let mut speaking = snapshot.clone();
+        speaking.audio = Some(AudioView {
+            physical_inputs: vec![],
+            virtual_rate: 48000,
+            virtual_bits: 32,
+            levels: vec![InputLevel {
+                channel: 1,
+                fresh: true,
+                current_dbfs: None,
+                held_dbfs: Some(-20.0),
+            }],
+        });
+        self.update(main, &speaking);
+        for (lamp, channel) in self.lamps.borrow().iter().zip(1..) {
+            let state = if channel == 1 {
+                Lamp::Voice
+            } else {
+                Lamp::NoData
+            };
+            lamp.smoke(&self.images, channel, state);
         }
     }
 }

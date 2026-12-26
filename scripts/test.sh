@@ -20,6 +20,7 @@ lean_output="$PWD/work/test/lean"
     cd verification
     lean -DwarningAsError=true Audio.lean
     lean -DwarningAsError=true Clock.lean
+    lean -DwarningAsError=true Lamp.lean
     lean -DwarningAsError=true -o "$lean_output/Control.olean" Control.lean
     export LEAN_PATH="$lean_output"
     lean -DwarningAsError=true Table.lean

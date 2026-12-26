@@ -9,7 +9,7 @@ and `scripts/test.sh` use this Rust workspace.
 
 | Crate | Responsibility |
 | --- | --- |
-| `app` | AppKit windows, menu-bar item, input selectors/meters, microphone authorization UI, diagnostic export, and application lifecycle notifications. |
+| `app` | AppKit windows, menu-bar item, input selectors and lamps, microphone authorization UI, diagnostic export, and application lifecycle notifications. |
 | `core` | Saved routing policy, atomic configuration persistence, the control state machine, bounded UI commands, owned display snapshots, and diagnostic export data. No HAL calls or unsafe code. |
 | `macos` | CoreAudio device/stream inspection, rate negotiation, microphone authorization checks, IOProc ownership, native buffer adapters, and session health observations. |
 | `audio` | Channel routing, dry input metering, SPSC FIFO, source-clock estimation, the speed that the virtual clock needs, windowed-sinc interpolation as the fallback, and the virtual driver's timeline ring and steerable clock. |
@@ -28,18 +28,19 @@ without silently falling back to another file.
 The AppKit main thread owns all UI objects and authorization prompts. It sends
 commands to `core::worker::Worker` and renders owned `Snapshot` values. It does
 not register, start, stop, or destroy audio IOProcs. The worker signals a run-loop
-source after each change of its snapshot, and the main thread then shows the change,
-also during menu interaction. A timer looks once a second for a change of the
-permission whose notification was lost. Controls are written only if their value
-differs, because AppKit lays them out again after every write.
+source after each change of its snapshot that a window or the menu shows. The main
+thread then shows the change, also during menu interaction. A timer looks once a second
+for a change of the permission whose notification was lost. Controls are written only if
+their value differs, because AppKit lays them out again after every write.
 
 One dedicated Rust control worker constructs and owns the native backend and
 `Controller`, including pending rate negotiation and the current session. It
 checks control/session health in each turn, one per `TURN`, and refreshes device
 inventory and driver diagnostics every second. Between two turns it sleeps until a signal
-arrives. It reads the levels and counters five times a second. While no window
-is on the screen, it leaves out these and the driver diagnostics. It then lists
-the devices only while no session is open, once after one has opened, and after the
+arrives. It reads the levels and counters five times a second. It stores each reading
+for the exported report, but wakes the main thread only if a lamp or the warning differs.
+While no window is on the screen, it leaves out these and the driver diagnostics. It then
+lists the devices only while no session is open, once after one has opened, and after the
 system's list of them changed. A change of the selected input ends the session, so
 none of these changes stays unnoticed. The command queue is bounded to 32 entries;
 Start/Stop intent, Quit, and system lifecycle notifications have separate atomic
@@ -129,6 +130,11 @@ dry selected-channel meters, and applies one of three policies: mono duplicates
 the selected input, stereo preserves the selected left/right pair, and mix sends
 their average to both outputs. Overview metering scans all physical inputs only
 while requested, with an upper bound of 512 channels.
+
+The windows show one lamp per input and no level. `Lamp::of` derives its state from the
+peak of the last three seconds and the limits `VOICE_DBFS` and `CLIPPED_DBFS`. The peak
+of the last callback alone would make a lamp flicker during speech. An input that no
+callback has updated lately shows that it has no data, whatever its last peak was.
 
 Selected stereo frames cross a bounded single-producer/single-consumer FIFO.
 Input and virtual microphone run on different clocks. The virtual device is our
