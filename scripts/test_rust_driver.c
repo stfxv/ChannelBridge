@@ -151,22 +151,37 @@ static void *perform_concurrently(void *opaque) {
     call->change->results[call->index]=(*driver)->PerformDeviceConfigurationChange(driver,Device,call->change->action,NULL);
     return NULL;
 }
-static void rate_change(double rate) {
+static void change_stopped_rate(double rate) {
     AudioObjectPropertyAddress a=address(kAudioDevicePropertyNominalSampleRate);
     double before=get_rate();
     assert((*driver)->SetPropertyData(driver,Device,0,&a,0,NULL,sizeof(rate),&rate)==0);
     UInt64 action=wait_action();
     assert(get_rate()==before); // Requested is not yet committed.
-    assert((*driver)->PerformDeviceConfigurationChange(driver,Device,action,NULL)!=0); // Still running.
-    assert((*driver)->StopIO(driver,Device,1)==0);
-    assert((*driver)->StopIO(driver,Device,2)==0);
-    // A rejected Perform consumes the request. The host need not call Abort;
-    // a new asynchronous request must be accepted after stopping I/O.
-    assert((*driver)->PerformDeviceConfigurationChange(driver,Device,action,NULL)!=0);
-    assert((*driver)->SetPropertyData(driver,Device,0,&a,0,NULL,sizeof(rate),&rate)==0);
-    action=wait_action();
     assert((*driver)->PerformDeviceConfigurationChange(driver,Device,action,NULL)==0);
-    assert(get_rate()==rate);
+    assert((*driver)->PerformDeviceConfigurationChange(driver,Device,action,NULL)!=0); // Done once.
+    assert(get_rate()==rate && get_u32(Device,kAudioDevicePropertyDeviceIsRunning)==0);
+}
+// According to its log, macOS 27.3 does not announce a client that joins a running one. The last
+// stop can then name a client that never started.
+static void check_joined_clients(void) {
+    assert((*driver)->StartIO(driver,Device,1)==0);
+    assert((*driver)->StopIO(driver,Device,2)==0);
+    assert(get_u32(Device,kAudioDevicePropertyDeviceIsRunning)==0);
+    change_stopped_rate(96000);
+    // The host stops all clients before it performs a change, so a start without a stop must not
+    // block this change or any later one.
+    assert((*driver)->StartIO(driver,Device,1)==0);
+    assert((*driver)->StartIO(driver,Device,2)==0);
+    assert((*driver)->StopIO(driver,Device,2)==0);
+    change_stopped_rate(48000);
+    puts("Joined clients: the rate changes after a stop by another client than the first");
+}
+static void rate_change(double rate) {
+    AudioObjectPropertyAddress a;
+    assert((*driver)->StopIO(driver,Device,1)==0);
+    assert(get_u32(Device,kAudioDevicePropertyDeviceIsRunning)==1);
+    assert((*driver)->StopIO(driver,Device,2)==0);
+    change_stopped_rate(rate);
     assert((*driver)->StartIO(driver,Device,1)==0);
     assert((*driver)->StartIO(driver,Device,2)==0);
     for (AudioObjectID stream=Input;stream<=Output;stream++) {
@@ -282,12 +297,13 @@ int main(int argc, char **argv) {
     AudioServerPlugInClientInfo client={1,1234,true,NULL};
     assert((*driver)->AddDeviceClient(driver,Device,&client)==0);
     client.mClientID=2; assert((*driver)->AddDeviceClient(driver,Device,&client)==0);
-    assert((*driver)->StartIO(driver,Device,1)==0);
-    assert((*driver)->StartIO(driver,Device,2)==0);
-    assert((*driver)->StartIO(driver,Device,2)!=0);
+    check_joined_clients();
     UInt64 seed, ticks; double sample;
+    assert((*driver)->StartIO(driver,Device,1)==0);
     assert((*driver)->GetZeroTimeStamp(driver,Device,1,&sample,&ticks,&seed)==0);
     UInt64 original_seed=seed;
+    assert((*driver)->StartIO(driver,Device,2)==0);
+    assert((*driver)->GetZeroTimeStamp(driver,Device,1,&sample,&ticks,&seed)==0 && seed==original_seed);
 
     float sent[512], received[512];
     for(int i=0;i<512;i++) sent[i]=(i%2)?-.5f:.25f;

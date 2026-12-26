@@ -175,7 +175,7 @@ fn describe(object: ObjectId, address: PropertyAddress) -> Result<Value, i32> {
         s if s == hal_abi::fourcc(b"livn") || s == hal_abi::fourcc(b"cstb") => {
             Ok(Value::Integer(1))
         }
-        s if s == hal_abi::fourcc(b"goin") => Ok(Value::Integer(state::running())),
+        s if s == hal_abi::fourcc(b"goin") => Ok(Value::Integer(u32::from(state::running()))),
         s if s == hal_abi::fourcc(b"dflt") => Ok(Value::Integer(u32::from(address.scope == IN))),
         s if [
             hal_abi::fourcc(b"sflt"),

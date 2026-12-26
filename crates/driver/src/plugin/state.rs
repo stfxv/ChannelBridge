@@ -1,4 +1,3 @@
-use super::host_boundary::BAD_OBJECT;
 use super::host_boundary::DEVICE;
 use super::host_boundary::ILLEGAL;
 use super::host_boundary::NOT_READY;
@@ -8,7 +7,6 @@ use crate::DriverAudio;
 use channelbridge_audio::device_clock::{DeviceClock, SharedClock, ZeroTimestamp};
 use channelbridge_contract::{ClockOffset, SUPPORTED_RATES, ZERO_TIMESTAMP_PERIOD};
 use channelbridge_hal_abi::interface::{HostInterface, HostRef};
-use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicPtr;
@@ -30,12 +28,14 @@ struct Pending {
 pub(super) struct Runtime {
     pub audio: DriverAudio,
     rate: AtomicU32,
-    started: AtomicU32,
     frequency: u64,
-    /// Published only while `clients` is locked.
+    /// Published only while `starts` is locked.
     clock: SharedClock,
     host: AtomicPtr<HostInterface>,
-    clients: Mutex<BTreeMap<u32, bool>>,
+    /// `StartIO` calls less `StopIO` calls. The clients that they name do not count: according to
+    /// its log, macOS 27.3 does not announce a client that joins a running one, and the last stop
+    /// can then name a client that never started.
+    starts: Mutex<u32>,
     worker: Mutex<Option<Worker>>,
     pending: Mutex<Pending>,
 }
@@ -60,11 +60,10 @@ pub(super) fn initialize(host: HostRef) -> i32 {
     let _ = RUNTIME.set(Runtime {
         audio,
         rate: AtomicU32::new(rate),
-        started: AtomicU32::new(0),
         frequency,
         clock: SharedClock::new(clock),
         host: AtomicPtr::new(host.cast_mut()),
-        clients: Mutex::new(BTreeMap::new()),
+        starts: Mutex::new(0),
         worker: Mutex::new(None),
         pending: Mutex::new(Pending {
             next: 1,
@@ -142,40 +141,8 @@ pub(super) fn rate() -> u32 {
     runtime().map_or(48_000, |r| r.rate.load(Ordering::Acquire))
 }
 #[must_use]
-pub(super) fn running() -> u32 {
-    runtime().map_or(0, |r| u32::from(r.started.load(Ordering::Acquire) != 0))
-}
-
-#[must_use]
-pub(super) fn add_client(id: u32) -> i32 {
-    let Some(r) = runtime() else {
-        return NOT_READY;
-    };
-    let Ok(mut clients) = r.clients.lock() else {
-        return UNSPECIFIED;
-    };
-    if clients.contains_key(&id) || clients.len() >= 256 {
-        return ILLEGAL;
-    }
-    clients.insert(id, false);
-    0
-}
-#[must_use]
-pub(super) fn remove_client(id: u32) -> i32 {
-    let Some(r) = runtime() else {
-        return NOT_READY;
-    };
-    let Ok(mut clients) = r.clients.lock() else {
-        return UNSPECIFIED;
-    };
-    match clients.get(&id) {
-        Some(false) => {
-            clients.remove(&id);
-            0
-        }
-        Some(true) => ILLEGAL,
-        None => BAD_OBJECT,
-    }
+pub(super) fn running() -> bool {
+    runtime().is_some_and(|r| r.starts.lock().is_ok_and(|starts| *starts != 0))
 }
 
 /// A clock that starts now at its nominal rate. The generation of the audio is its seed, so that
@@ -186,7 +153,7 @@ fn new_clock(audio: &DriverAudio, frequency: u64, rate: u32) -> Option<DeviceClo
     DeviceClock::new(system::now(), frequency, rate, ZERO_TIMESTAMP_PERIOD, seed)
 }
 
-/// The caller holds the lock on `clients`, and no client runs.
+/// The caller holds the lock on `starts`, and no client runs.
 #[must_use]
 fn reset_clock(r: &Runtime, rate: u32) -> i32 {
     if r.audio.next_generation().is_none() {
@@ -203,7 +170,7 @@ fn reset_clock(r: &Runtime, rate: u32) -> i32 {
 /// The offset of a stopped clock is zero, because the next start resets it.
 #[must_use]
 pub(super) fn clock_offset() -> ClockOffset {
-    let clock = runtime().filter(|_| running() != 0).map(|r| &r.clock);
+    let clock = runtime().filter(|_| running()).map(|r| &r.clock);
     ClockOffset {
         ppb: clock
             .and_then(SharedClock::load)
@@ -217,10 +184,10 @@ pub(super) fn steer_clock(offset: ClockOffset) -> i32 {
     let Some(r) = runtime() else {
         return NOT_READY;
     };
-    let Ok(_clients) = r.clients.lock() else {
+    let Ok(starts) = r.starts.lock() else {
         return UNSPECIFIED;
     };
-    if running() == 0 {
+    if *starts == 0 {
         return NOT_READY;
     }
     let steered = r
@@ -235,45 +202,37 @@ pub(super) fn steer_clock(offset: ClockOffset) -> i32 {
 }
 
 #[must_use]
-pub(super) fn start(id: u32) -> i32 {
+pub(super) fn start() -> i32 {
     let Some(r) = runtime() else {
         return NOT_READY;
     };
-    let Ok(mut clients) = r.clients.lock() else {
+    let Ok(mut starts) = r.starts.lock() else {
         return UNSPECIFIED;
     };
-    let Some(started) = clients.get_mut(&id) else {
-        return BAD_OBJECT;
+    let Some(more) = starts.checked_add(1) else {
+        return UNSPECIFIED;
     };
-    if *started {
-        return ILLEGAL;
-    }
-    if r.started.load(Ordering::Acquire) == 0 {
-        let status = reset_clock(r, self::rate());
+    if *starts == 0 {
+        let status = reset_clock(r, rate());
         if status != 0 {
             return status;
         }
     }
-    *started = true;
-    r.started.fetch_add(1, Ordering::Release);
+    *starts = more;
     0
 }
 #[must_use]
-pub(super) fn stop(id: u32) -> i32 {
+pub(super) fn stop() -> i32 {
     let Some(r) = runtime() else {
         return NOT_READY;
     };
-    let Ok(mut clients) = r.clients.lock() else {
+    let Ok(mut starts) = r.starts.lock() else {
         return UNSPECIFIED;
     };
-    let Some(started) = clients.get_mut(&id) else {
-        return BAD_OBJECT;
-    };
-    if !*started {
+    let Some(fewer) = starts.checked_sub(1) else {
         return ILLEGAL;
-    }
-    *started = false;
-    r.started.fetch_sub(1, Ordering::Release);
+    };
+    *starts = fewer;
     0
 }
 
@@ -313,6 +272,7 @@ pub(super) fn request_rate(rate: u32) -> i32 {
     0
 }
 
+/// The host stops all IO before it calls this, and starts it again afterwards.
 #[must_use]
 pub(super) fn perform_rate_change(action: u64) -> i32 {
     let Some(r) = runtime() else {
@@ -328,12 +288,10 @@ pub(super) fn perform_rate_change(action: u64) -> i32 {
         return ILLEGAL;
     }
     pending.change = None;
-    let Ok(_clients) = r.clients.lock() else {
+    let Ok(mut starts) = r.starts.lock() else {
         return UNSPECIFIED;
     };
-    if r.started.load(Ordering::Acquire) != 0 {
-        return ILLEGAL;
-    }
+    *starts = 0;
     reset_clock(r, rate)
 }
 

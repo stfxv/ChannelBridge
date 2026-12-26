@@ -30,6 +30,7 @@ still happen. Drop a row when it no longer can.
 | A control sends the action that it shows | 8b23fa1, b588c50 | `crates/app/src/native/smoke.rs` |
 | A saved channel that the device lacks stays selected as "Ch 9（未接続）" and never becomes another channel | 545c499 | `crates/app/src/routing_controls.rs`, called by the smoke test |
 | Match driver rate changes by request ID, and allow a retry after a rejection | 493ae6e, 8e4d08d | `scripts/test_rust_driver.c` |
+| The driver counts starts and stops, and never asks which client they name. It kept a list of started clients, and after two apps had overlapped it refused every rate change until the audio service restarted | f03ec92 | `scripts/test_rust_driver.c`, `verification/Control.lean` |
 | The zero timestamp period is at least 10,923 frames | 7ac980c | `zero_timestamp_period_boundaries` |
 | Publish settings and reports atomically, without reusing a temporary name | 9185aa2 | `save_preserves_occupied_work_names_and_publishes_hidden_destinations` |
 | A document names the constant and does not repeat its number. The manuals still gave the filter and the reserve that 2655147 had replaced | 293472d, 2655147 | `scripts/check-docs.sh`, for `ARCHITECTURE.md` and `RUST_AUDIO_TEST.md` |

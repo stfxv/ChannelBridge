@@ -15,7 +15,7 @@ and `scripts/test.sh` use this Rust workspace.
 | `audio` | Channel routing, dry input metering, SPSC FIFO, source-clock estimation, the speed that the virtual clock needs, windowed-sinc interpolation as the fallback, and the virtual driver's timeline ring and steerable clock. |
 | `contract` | Production/test identifiers, supported virtual sample rates, and the versioned protocol between app and driver. No unsafe code. |
 | `hal-abi` | Rust declarations matching the Apple HAL ABI, including stream formats, timestamps, and the driver/host function tables. |
-| `driver` | Independent HAL plug-in, properties and client lifetime, the virtual clock with its speed and rate changes, and timestamped stereo transfers. It must not call the app-side CoreAudio client APIs. |
+| `driver` | Independent HAL plug-in, properties, the virtual clock with its speed and rate changes, and timestamped stereo transfers. It must not call the app-side CoreAudio client APIs. |
 
 The `production` feature chooses the existing production device UID, bundle IDs,
 and settings directory through `contract::DEPLOYMENT`. Test builds use separate
@@ -212,8 +212,8 @@ next launch.
 The app writes rendered stereo PCM to the virtual driver's output stream. The
 driver stores it by absolute sample frame and generation in an atomic timeline
 ring. Receiver applications read the matching frames from the input stream;
-missing or invalid positions produce silence. Rate changes and the first
-active driver client reset the virtual clock and invalidate old generations.
+missing or invalid positions produce silence. Rate changes and the start of a
+stopped device reset the virtual clock and invalidate old generations.
 Multiple readers do not consume or erase each other's frames.
 
 Audio callbacks use preallocated storage and atomic observations. App-side DSP
