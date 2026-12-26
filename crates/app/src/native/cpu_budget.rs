@@ -17,13 +17,15 @@ use channelbridge_core::worker::Worker;
 use objc2::DefinedClass;
 use objc2::MainThreadMarker;
 use objc2::runtime::ProtocolObject;
-use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
-use objc2_foundation::{NSDate, NSRunLoop};
+use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSEventMask};
+use objc2_foundation::{NSDate, NSDefaultRunLoopMode};
 use std::cell::Cell;
 use std::time::Duration;
 use std::time::Instant;
 
 const CHANNELS: u32 = 32;
+/// Of the control thread at the levels, while a window is open.
+const LOOKS_PER_SECOND: u32 = 5;
 
 #[repr(C)]
 #[derive(Default)]
@@ -42,7 +44,9 @@ fn main_thread_cpu() -> Duration {
     Duration::new(time.seconds as u64, time.nanoseconds as u32)
 }
 
-/// Sends audio from one device whose levels change with every look, as those of a microphone do.
+/// Sends audio from one device whose levels change with every look, as those of a microphone do. Its
+/// inputs clip every five seconds, and each clip is held for three. So the lamps change more often
+/// than those of a voice.
 struct Levels(Cell<u32>);
 impl Levels {
     fn formats() -> Vec<InputFormat> {
@@ -76,12 +80,14 @@ impl Backend for Levels {
     fn audio_view(&self, _: &(), config: &Config, _: bool) -> Option<AudioView> {
         self.0.set(self.0.get() + 1);
         let level = |channel| {
-            let current = -20.0 - (self.0.get() * 7 % 40) as f32 / 10.0 - channel as f32;
+            let look = self.0.get();
+            let current = -20.0 - (look * 7 % 40) as f32 / 10.0 - channel as f32;
+            let clipped = look % (5 * LOOKS_PER_SECOND) < 3 * LOOKS_PER_SECOND;
             InputLevel {
                 channel,
                 fresh: true,
                 current_dbfs: Some(current),
-                held_dbfs: Some(-20.0 - channel as f32),
+                held_dbfs: Some(if clipped { 0.0 } else { -20.0 - channel as f32 }),
             }
         };
         Some(AudioView {
@@ -136,14 +142,23 @@ pub(super) fn run(main: MainThreadMarker, open: bool, seconds: f64) {
             worker,
             // A session needs no real permission here. The watch still asks for the status.
             permission_monitor: false,
-            // The window server shows no window while the screen is locked.
-            always_seen: open,
         },
     );
     app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     let timer = application::start_timer(main, &delegate);
+    // Handles events as `NSApplication::run` does. The window server tells with one that a window shows.
     let wait = |seconds: f64| {
-        NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(seconds));
+        let end = NSDate::dateWithTimeIntervalSinceNow(seconds);
+        // SAFETY: The mode is an immutable framework constant.
+        let mode = unsafe { NSDefaultRunLoopMode };
+        while let Some(event) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+            NSEventMask::Any,
+            Some(&end),
+            mode,
+            true,
+        ) {
+            app.sendEvent(&event);
+        }
     };
     {
         let state = delegate.ivars().runtime.borrow();
@@ -176,10 +191,11 @@ pub(super) fn run(main: MainThreadMarker, open: bool, seconds: f64) {
     let runtime = runtime.expect("budget runtime");
     let snapshot = runtime.worker.snapshot();
     assert!(snapshot.state == CaptureState::Sending);
-    assert_eq!(snapshot.watched, open);
-    if open && !runtime.screen.seen() {
-        eprintln!("The window is covered or the screen is locked: drawing can be missing");
-    }
+    assert_eq!(
+        (runtime.screen.seen(), snapshot.watched),
+        (open, open),
+        "The window is covered or the screen is locked, so nothing was drawn"
+    );
     runtime.screen.window.close();
     runtime.worker.join().expect("budget worker shutdown");
     println!(

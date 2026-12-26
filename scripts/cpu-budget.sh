@@ -1,7 +1,8 @@
 #!/bin/bash
 # Measures what the app and the driver cost while 48 kHz stereo is sent. Opens no audio device and
 # asks for no permission. With the part "main thread, window open", a nearly transparent window
-# shows on the screen for some seconds.
+# shows on the screen for some seconds. It fails if other windows cover this one or the screen is
+# locked, because the system then draws nothing.
 #
 # Usage: bash scripts/cpu-budget.sh [seconds per run] [runs]
 #
@@ -136,5 +137,4 @@ callback "output callback, driver without a steerable clock" resampled-output "$
             "$state" "$questions" "$fast_ms" "$slow_ms"
     done
     printf 'driver: %s %% for the work of the system\n' "$driver_host_percent"
-    sort "$results/log" | uniq | grep -E '^The window' || true
 } >&2

@@ -31,8 +31,6 @@ pub(super) struct Runtime {
     pub(super) screen: Screen,
     pub(super) worker: channelbridge_core::worker::Worker,
     pub(super) permission_monitor: bool,
-    /// Shows levels in a window that the window server does not show. Only for measurements.
-    pub(super) always_seen: bool,
 }
 pub(super) struct DelegateState {
     _power: Retained<power_observer::PowerObserver>,
@@ -172,9 +170,7 @@ impl AppDelegate {
         };
         let screen = &runtime.screen;
         // The worker publishes another snapshot when this changes.
-        runtime
-            .worker
-            .set_watched(runtime.always_seen || screen.seen());
+        runtime.worker.set_watched(screen.seen());
         let snapshot = runtime.worker.snapshot();
         if runtime.permission_monitor && !snapshot.finished {
             screen.sync_permission(&runtime.worker);
@@ -337,7 +333,6 @@ pub fn run() {
             screen,
             worker,
             permission_monitor: !smoke,
-            always_seen: false,
         },
     );
     if !smoke {
