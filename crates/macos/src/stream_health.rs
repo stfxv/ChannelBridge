@@ -51,7 +51,7 @@ impl StreamHealth {
     }
 
     /// Start a fresh buffering grace period only when sending is enabled.
-    /// Reapplying mode/mute settings must not hide a stalled output stream.
+    /// Reapplying mode settings must not hide a stalled output stream.
     pub(crate) fn routed(&mut self, sending: bool, rendered_frames: u64, now: Instant) {
         if sending {
             self.rendering
@@ -113,6 +113,7 @@ mod tests {
     use channelbridge_audio::routing::AtomicRouting;
     use channelbridge_audio::routing::Mode;
     use channelbridge_audio::routing::Selection;
+    use channelbridge_core::worker::OutputGate;
     use channelbridge_hal_abi as hal_abi;
     use channelbridge_hal_abi::AudioBuffer;
     use channelbridge_hal_abi::AudioBufferList;
@@ -130,7 +131,7 @@ mod tests {
 
     impl SyntheticStream {
         fn new(sending: bool, muted: bool) -> Self {
-            let selection = Selection::new(1, 2, Mode::Stereo, muted)
+            let selection = Selection::new(1, 2, Mode::Stereo)
                 .expect("fixture channel numbers are nonzero and within the selection encoding");
             let routing = Arc::new(AtomicRouting::new(selection));
             routing
@@ -158,12 +159,15 @@ mod tests {
                         "fixture rate and host frequency are nonzero; fixed callback scratch allocation fits",
                     ),
             );
+            let gate = OutputGate::default();
+            gate.set_muted(muted);
             let output = OutputCallback::new(
                 OutputProcessor::new(consumer, 48_000, 48_000, 512).expect("fixture rates are supported and the target lies above lookahead within queue capacity"),
                 Arc::clone(&routing),
             )
             .expect("fixture can allocate the fixed 4096-frame callback scratch buffer")
-            .with_source_clock(capture.source_clock());
+            .with_source_clock(capture.source_clock())
+            .with_output_gate(gate);
             Self {
                 capture,
                 output,

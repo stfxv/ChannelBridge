@@ -46,14 +46,7 @@ impl RateFollow {
     /// Read the physical source's nominal rate without changing either device.
     pub fn source_rate(source_uid: &str) -> Result<u32, Box<dyn std::error::Error>> {
         let devices = devices::list()?;
-        let mut matching = devices
-            .iter()
-            .filter_map(|entry| entry.as_ref().ok())
-            .filter(|device| device.uid == source_uid);
-        let source = matching.next().ok_or("selected source is unavailable")?;
-        if matching.next().is_some() {
-            return Err("duplicate source UID".into());
-        }
+        let source = devices::find(&devices, source_uid)?;
         let rate = nominal_rate(source.id)?;
         if rate.fract() != 0.0 || !(8000.0..=768000.0).contains(&rate) {
             return Err("unsupported source rate".into());
@@ -74,16 +67,7 @@ impl RateFollow {
             return Err("unsupported virtual rate".into());
         }
         let devices = devices::list()?;
-        let mut matching = devices
-            .iter()
-            .filter_map(|entry| entry.as_ref().ok())
-            .filter(|device| device.uid == target_uid);
-        let device = matching
-            .next()
-            .ok_or("virtual microphone driver is not loaded")?;
-        if matching.next().is_some() {
-            return Err("duplicate virtual microphone UID".into());
-        }
+        let device = devices::find(&devices, target_uid)?;
         if nominal_rate(device.id)? != f64::from(desired) {
             let address = PropertyAddress {
                 selector: hal_abi::fourcc(b"nsrt"),

@@ -5,18 +5,19 @@ set_option warningAsError true
 
 namespace ChannelBridge.Control
 
--- routing.rs: field widths and positions match the atomic routing word.
-def encodeRouting (left right : BitVec 9) (mode : BitVec 2) (muted overview sending : BitVec 1)
+-- routing.rs: field widths and positions match the atomic routing word, which
+-- leaves bit 20 unused.
+def encodeRouting (left right : BitVec 9) (mode : BitVec 2) (overview sending : BitVec 1)
     (generation : BitVec 41) : BitVec 64 :=
   left.zeroExtend 64 ||| (right.zeroExtend 64 <<< 9) ||| (mode.zeroExtend 64 <<< 18) |||
-    (muted.zeroExtend 64 <<< 20) ||| (overview.zeroExtend 64 <<< 21) |||
-    (sending.zeroExtend 64 <<< 22) ||| (generation.zeroExtend 64 <<< 23)
+    (overview.zeroExtend 64 <<< 21) ||| (sending.zeroExtend 64 <<< 22) |||
+    (generation.zeroExtend 64 <<< 23)
 
 theorem routing_fields_round_trip (left right : BitVec 9) (mode : BitVec 2)
-    (muted overview sending : BitVec 1) (generation : BitVec 41) :
-    let word := encodeRouting left right mode muted overview sending generation
+    (overview sending : BitVec 1) (generation : BitVec 41) :
+    let word := encodeRouting left right mode overview sending generation
     word.truncate 9 = left ∧ (word >>> 9).truncate 9 = right ∧
-    (word >>> 18).truncate 2 = mode ∧ (word >>> 20).truncate 1 = muted ∧
+    (word >>> 18).truncate 2 = mode ∧
     (word >>> 21).truncate 1 = overview ∧ (word >>> 22).truncate 1 = sending ∧
     (word >>> 23).truncate 41 = generation := by
   dsimp [encodeRouting]
@@ -140,6 +141,69 @@ theorem stopped_or_obsolete_output_is_silent (blocked : Bool) (rendered current 
     (rejected : blocked = true ∨ rendered ≠ current) :
     publishOutput blocked rendered current = false := by
   rcases rejected with stopped | obsolete <;> simp [publishOutput, *]
+
+-- worker.rs and output.rs: Worker::set_muted changes only the running mute. The
+-- output callback and Worker::snapshot both read it. Each worker turn ends with
+-- save_mute, which saves the running mute if the saved one differs. A failure
+-- waits for the next change. The shutdown forgets the failure and tries again.
+structure MuteState where
+  running : Bool
+  saved : Bool
+  failed : Bool
+
+inductive MuteEvent
+  | mute (muted : Bool)
+  | configure (muted succeeded : Bool)
+  | turn (succeeded : Bool)
+
+def MuteState.launch (saved : Bool) : MuteState := ⟨saved, saved, false⟩
+
+def MuteState.save (state : MuteState) (succeeded : Bool) : MuteState :=
+  if state.saved = state.running then { state with failed := false }
+  else if state.failed then state
+  else if succeeded then { state with saved := state.running }
+  else { state with failed := true }
+
+def MuteState.step (state : MuteState) : MuteEvent → MuteState
+  | .mute muted => { state with running := muted }
+  | .configure muted succeeded => if succeeded then { state with saved := muted } else state
+  | .turn succeeded => state.save succeeded
+
+def MuteState.shutdown (state : MuteState) (succeeded : Bool) : MuteState :=
+  { state with failed := false }.save succeeded
+
+def MuteState.silent (state : MuteState) : Bool := state.running
+
+def MuteState.shownMuted (state : MuteState) : Bool := state.running
+
+theorem shown_mute_equals_the_output (saved : Bool) (events : List MuteEvent) :
+    let after := events.foldl MuteState.step (.launch saved)
+    after.shownMuted = after.silent := by rfl
+
+theorem unmute_is_audible_at_once (state : MuteState) :
+    (state.step (.mute false)).silent = false := by rfl
+
+theorem mute_holds_until_the_user_unmutes (state : MuteState) (events : List MuteEvent)
+    (kept : .mute false ∉ events) :
+    (events.foldl MuteState.step (state.step (.mute true))).silent = true := by
+  have start : (state.step (.mute true)).silent = true := rfl
+  generalize state.step (.mute true) = state at start
+  induction events generalizing state with
+  | nil => exact start
+  | cons event events ih =>
+    refine ih (fun later => kept (.tail _ later)) (state.step event) ?_
+    cases event <;> grind [MuteState.step, MuteState.save, MuteState.silent]
+
+theorem turn_saves_the_mute_or_reports_a_failure (state : MuteState) (succeeded : Bool) :
+    let after := state.step (.turn succeeded)
+    after.saved = after.running ∨ after.failed = true := by
+  grind [MuteState.step, MuteState.save]
+
+theorem shutdown_saves_the_mute_or_reports_a_failure (state : MuteState) (succeeded : Bool) :
+    let after := state.shutdown succeeded
+    if succeeded then after.saved = state.running
+    else after.saved = state.running ∨ after.failed = true := by
+  grind [MuteState.shutdown, MuteState.save]
 
 -- controller.rs: projection at command and tick boundaries. Cold startup
 -- has no pending negotiation, no session, and no send intent.

@@ -1,4 +1,4 @@
-//! One atomic snapshot for channel/mode/mute/preview/stream-generation changes.
+//! One atomic snapshot for channel/mode/preview/stream-generation changes.
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,14 +13,13 @@ pub struct Selection {
     left: usize,
     right: usize,
     mode: Mode,
-    muted: bool,
 }
 impl Selection {
     /// Accepts one-based channels in `1..=512` and stores zero-based indices.
     /// Mono uses `left` for both channels and ignores `right`. Returns `None`
     /// when a channel used by the selected mode is outside that range.
     #[must_use]
-    pub fn new(left: u32, right: u32, mode: Mode, muted: bool) -> Option<Self> {
+    pub fn new(left: u32, right: u32, mode: Mode) -> Option<Self> {
         if !(1..=512).contains(&left) {
             return None;
         }
@@ -32,7 +31,6 @@ impl Selection {
             left: left as usize - 1,
             right: right as usize - 1,
             mode,
-            muted,
         })
     }
     #[must_use]
@@ -46,10 +44,6 @@ impl Selection {
     #[must_use]
     pub fn mode(&self) -> Mode {
         self.mode
-    }
-    #[must_use]
-    pub fn muted(&self) -> bool {
-        self.muted
     }
     #[must_use]
     pub fn available(&self, channels: usize) -> bool {
@@ -77,7 +71,6 @@ impl Routing {
         self.selection.left as u64
             | ((self.selection.right as u64) << 9)
             | (mode << 18)
-            | (u64::from(self.selection.muted) << 20)
             | (u64::from(self.overview) << 21)
             | (u64::from(self.sending) << 22)
             | (self.generation << GENERATION_SHIFT)
@@ -93,7 +86,6 @@ impl Routing {
                     2 => Mode::Mix,
                     _ => Mode::Mono,
                 },
-                muted: word & (1 << 20) != 0,
             },
             overview: word & (1 << 21) != 0,
             sending: word & (1 << 22) != 0,
@@ -188,14 +180,14 @@ mod tests {
     use super::*;
     #[test]
     fn mode_edits_are_atomic_but_start_stop_retires_old_audio() {
-        let mono = Selection::new(512, 999, Mode::Mono, false)
+        let mono = Selection::new(512, 999, Mode::Mono)
             .expect("mono uses left channel 512 and ignores the saved right channel");
         assert!(!mono.available(511));
         let settings = AtomicRouting::new(mono);
         let start = settings
             .configure(mono, /* sending */ true, /* overview */ false)
             .expect("fixture selection is encodable and generation space is not exhausted");
-        let stereo = Selection::new(10, 16, Mode::Stereo, true)
+        let stereo = Selection::new(10, 16, Mode::Stereo)
             .expect("fixture channel numbers are nonzero and within the selection encoding");
         let changed = settings
             .configure(stereo, /* sending */ true, /* overview */ true)

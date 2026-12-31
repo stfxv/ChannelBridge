@@ -8,6 +8,7 @@ mod native {
     use channelbridge_audio::routing::AtomicRouting;
     use channelbridge_audio::routing::Mode;
     use channelbridge_audio::routing::Selection;
+    use channelbridge_core::worker::OutputGate;
     use channelbridge_hal_abi as hal_abi;
     use channelbridge_hal_abi::AudioBuffer;
     use channelbridge_hal_abi::AudioBufferList;
@@ -65,7 +66,7 @@ mod native {
     }
 
     pub fn run() {
-        let selected = Selection::new(3, 7, Mode::Stereo, false)
+        let selected = Selection::new(3, 7, Mode::Stereo)
             .expect("fixture channel numbers are nonzero and within the selection encoding");
         let routing = Arc::new(AtomicRouting::new(selected));
         let (writer, reader) = meters::meter_bank(10, 24000000)
@@ -98,9 +99,11 @@ mod native {
         let processor = OutputProcessor::new(consumer, 48000, 48000, 768).expect(
             "fixture rates are supported and the target lies above lookahead within queue capacity",
         );
+        let gate = OutputGate::default();
         let output = OutputCallback::new(processor, Arc::clone(&routing))
             .expect("fixture can allocate the fixed 4096-frame callback scratch buffer")
-            .with_source_clock(capture.source_clock());
+            .with_source_clock(capture.source_clock())
+            .with_output_gate(gate.clone());
         let mut incoming = [[0.25_f32; 10]; 512];
         let mut outgoing = [[0.0_f32; 2]; 512];
         let input = AudioBufferList {
@@ -132,22 +135,10 @@ mod native {
                     .expect("fixture selection is encodable and generation space is not exhausted");
             }
             if index == 32 {
-                routing
-                    .configure(
-                        Selection::new(3, 7, Mode::Stereo, true).expect(
-                            "fixture channel numbers are nonzero and within the selection encoding",
-                        ),
-                        /* sending */ true,
-                        /* overview */ true,
-                    )
-                    .expect(
-                        "fixture channel numbers are nonzero and within the selection encoding",
-                    );
+                gate.set_muted(true);
             }
             if index == 48 {
-                routing
-                    .configure(selected, /* sending */ true, /* overview */ true)
-                    .expect("fixture selection is encodable and generation space is not exhausted");
+                gate.set_muted(false);
             }
             if index == 96 {
                 routing

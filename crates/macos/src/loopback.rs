@@ -227,17 +227,8 @@ pub fn run(duration: Duration) -> Result<Report, Box<dyn std::error::Error>> {
     if duration < Duration::from_secs(1) || duration > Duration::from_secs(30) {
         return Err("probe duration must be between 1 and 30 seconds".into());
     }
-    let mut selected = None;
-    let available_devices = devices::list()?.into_iter().flatten();
-    for device in available_devices {
-        if device.uid == TEST_DEVICE_UID {
-            if selected.is_some() {
-                return Err("duplicate Rust test UID".into());
-            }
-            selected = Some(device);
-        }
-    }
-    let device = selected.ok_or("Rust test driver is not loaded")?;
+    let inventory = devices::list()?;
+    let device = devices::find(&inventory, TEST_DEVICE_UID)?;
     verify_format(device.id, hal_abi::fourcc(b"inpt"))?;
     verify_format(device.id, hal_abi::fourcc(b"outp"))?;
     let mut registration = crate::io::Registration::try_new(device.id, Context::new(device.rate))?;

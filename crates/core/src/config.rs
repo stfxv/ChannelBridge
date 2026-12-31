@@ -16,6 +16,7 @@ pub struct Config {
     pub left: u32,
     pub right: u32,
     pub mode: Mode,
+    /// The mute that the next launch starts with. `OutputGate` holds the running one.
     pub muted: bool,
     pub auto_send_on_resume: bool,
 }

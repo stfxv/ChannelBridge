@@ -5,6 +5,7 @@ use crate::source_clock::SourceClock;
 use channelbridge_audio::StereoFrame;
 use channelbridge_audio::output_processor::OutputProcessor;
 use channelbridge_audio::routing::AtomicRouting;
+use channelbridge_core::worker::OutputGate;
 use channelbridge_hal_abi::AudioBufferList;
 use std::cell::UnsafeCell;
 use std::panic;
@@ -22,7 +23,7 @@ pub struct OutputCallback {
     source_clock: Arc<SourceClock>,
     state: UnsafeCell<State>,
     routing: Arc<AtomicRouting>,
-    pub(crate) output_gate: channelbridge_core::worker::OutputGate,
+    output_gate: OutputGate,
     gate: CallbackGate,
     callbacks: AtomicU64,
     accepted_frames: AtomicU64,
@@ -100,6 +101,11 @@ impl OutputCallback {
         self
     }
     #[must_use]
+    pub fn with_output_gate(mut self, gate: OutputGate) -> Self {
+        self.output_gate = gate;
+        self
+    }
+    #[must_use]
     pub fn stats(&self) -> OutputStats {
         let minimum = self.fifo_min.load(Ordering::Acquire);
         let observed = minimum != u64::MAX;
@@ -167,7 +173,7 @@ impl OutputCallback {
             self.buffered_target
                 .store(state.processor.target_frames() as u64, Ordering::Release);
             // Muted callbacks still advance DSP and consume queued input.
-            let target = if route.selection.muted() { 0.0 } else { 1.0 };
+            let target = if self.output_gate.muted() { 0.0 } else { 1.0 };
             let output_samples = output.iter_mut().zip(frames.iter());
             for (destination, frame) in output_samples {
                 if state.gain < target {
@@ -236,7 +242,7 @@ pub(crate) mod tests {
     use channelbridge_audio::routing::Selection;
     use channelbridge_hal_abi::AudioBuffer;
     pub(crate) fn undersized_scratch_callback() -> OutputCallback {
-        let selection = Selection::new(1, 2, Mode::Stereo, false)
+        let selection = Selection::new(1, 2, Mode::Stereo)
             .expect("both fixture channels fit the selection encoding");
         let routing = Arc::new(AtomicRouting::new(selection));
         routing
@@ -250,10 +256,209 @@ pub(crate) mod tests {
         callback.state.get_mut().scratch = Box::new([]);
         callback
     }
+    /// A sending worker whose saves wait for a verdict from the test.
+    struct HeldSaves {
+        gate: std::sync::mpsc::Sender<OutputGate>,
+        /// The mute in each save that starts.
+        entered: std::sync::mpsc::Sender<bool>,
+        verdict: std::sync::mpsc::Receiver<Result<(), String>>,
+        routed: std::sync::mpsc::Sender<bool>,
+        routing: Arc<AtomicRouting>,
+    }
+    impl channelbridge_core::controller::Backend for HeldSaves {
+        type Pending = ();
+        type Session = ();
+        fn set_output_gate(&mut self, gate: OutputGate) {
+            self.gate.send(gate).expect("the test waits for the gate");
+        }
+        fn save(&mut self, config: &channelbridge_core::Config) -> Result<(), String> {
+            self.entered
+                .send(config.muted)
+                .map_err(|error| error.to_string())?;
+            self.verdict.recv().map_err(|error| error.to_string())?
+        }
+        fn negotiate(&mut self, _: &channelbridge_core::Config) -> Result<(), String> {
+            Ok(())
+        }
+        fn ready(&mut self, _: &()) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn open(&mut self, _: &channelbridge_core::Config) -> Result<(), String> {
+            Ok(())
+        }
+        fn healthy(&mut self, _: &(), _: &channelbridge_core::Config) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn route(
+            &mut self,
+            _: &(),
+            _: &channelbridge_core::Config,
+            sending: bool,
+            overview: bool,
+        ) -> Result<(), String> {
+            self.routing
+                .configure(self.routing.load().selection, sending, overview)
+                .ok_or("fixture routing update failed")?;
+            self.routed.send(sending).map_err(|error| error.to_string())
+        }
+        fn close(&mut self, (): ()) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    #[test]
+    fn shown_mute_matches_the_output_whatever_the_control_thread_does() {
+        use channelbridge_core::Command;
+        use channelbridge_core::Config;
+        use channelbridge_core::worker::{Snapshot, Worker};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let timeout = Duration::from_secs(3);
+        let selection = Selection::new(1, 2, Mode::Stereo)
+            .expect("both fixture channels fit the selection encoding");
+        let routing = Arc::new(AtomicRouting::new(selection));
+        let (gate, receive_gate) = mpsc::channel();
+        let (entered, save_entered) = mpsc::channel();
+        let (send_verdict, verdict) = mpsc::channel();
+        let (routed, routes) = mpsc::channel();
+        let launched_muted = Config {
+            device_uid: "source".into(),
+            muted: true,
+            ..Config::default()
+        };
+        let backend = HeldSaves {
+            gate,
+            entered,
+            verdict,
+            routed,
+            routing: Arc::clone(&routing),
+        };
+        let worker = Worker::spawn(launched_muted.clone(), move || Ok(backend))
+            .expect("fixture worker can start");
+        let (mut producer, consumer) =
+            fifo::stereo_queue(8192).expect("fixture capacity is a power of two");
+        let processor = OutputProcessor::new(consumer, 48000, 48000, 1024)
+            .expect("fixture target fits the queue and exceeds filter lookahead");
+        let gate = receive_gate
+            .recv_timeout(timeout)
+            .expect("worker installs the output gate at startup");
+        let callback = OutputCallback::new(processor, Arc::clone(&routing))
+            .expect("fixture can allocate callback scratch storage")
+            .with_output_gate(gate);
+        worker
+            .send(Command::PermissionChanged(true))
+            .expect("worker admission is open");
+        worker.send(Command::Start).expect("start skips the queue");
+        while !routes
+            .recv_timeout(timeout)
+            .expect("fixture worker routes its live session")
+        {}
+        let generation = routing.load().generation;
+        let old = [StereoFrame::new(0.5, 0.5); 512];
+        for _ in 0..3 {
+            assert_eq!(producer.push_generation(&old, generation), 512);
+        }
+        let fresh = [StereoFrame::new(-0.25, -0.25); 512];
+        let mut hears = |muted: bool| {
+            assert_eq!(worker.snapshot().config.muted, muted, "shown mute");
+            assert_eq!(producer.push_generation(&fresh, generation), 512);
+            let mut samples = [[0.0_f32; 2]; 512];
+            let mut buffer = AudioBufferList {
+                count: 1,
+                buffers: [AudioBuffer {
+                    channels: 2,
+                    byte_size: 4096,
+                    data: samples.as_mut_ptr().cast(),
+                }],
+            };
+            // SAFETY: The fixture owns the live stereo descriptors and exclusive sample storage.
+            unsafe { callback.process(&mut buffer, None) };
+            assert!(
+                samples.iter().all(|frame| frame[0] <= 0.0),
+                "audio from before the unmute is never heard"
+            );
+            let settled = if muted { 0.0 } else { -0.25 };
+            assert!(
+                samples[64..]
+                    .iter()
+                    .all(|frame| (frame[0] - settled).abs() < 0.001),
+                "the output has the shown mute after one ramp"
+            );
+        };
+        // What the mute button does.
+        let click = || worker.set_muted(!worker.snapshot().config.muted);
+        let next_save = || {
+            save_entered
+                .recv_timeout(timeout)
+                .expect("worker enters the next save")
+        };
+        let finish_save = |result: Result<(), &str>| {
+            send_verdict
+                .send(result.map_err(str::to_owned))
+                .expect("worker waits in save");
+        };
+        let wait = |reached: &dyn Fn(&Snapshot) -> bool| {
+            let deadline = std::time::Instant::now() + timeout;
+            while !reached(&worker.snapshot()) {
+                assert!(std::time::Instant::now() < deadline, "worker state");
+                std::thread::yield_now();
+            }
+        };
+
+        for _ in 0..8 {
+            hears(true);
+        }
+        click();
+        assert!(!next_save(), "the unmute is being saved");
+        hears(false);
+        while worker.send(Command::Overview(false)).is_ok() {}
+        click();
+        hears(true);
+        finish_save(Ok(()));
+        assert!(
+            next_save(),
+            "a mute during a save with a full queue is saved"
+        );
+        finish_save(Err("disk full"));
+        wait(&|shown| shown.command_error.is_some());
+        hears(true);
+        assert!(
+            save_entered
+                .recv_timeout(Duration::from_millis(100))
+                .is_err(),
+            "a failed save is not repeated on every turn"
+        );
+        click();
+        wait(&|shown| shown.command_error.is_none());
+        hears(false);
+
+        worker
+            .send(Command::Configure(launched_muted))
+            .expect("the queue has room");
+        assert!(next_save(), "the configuration carries an older mute");
+        hears(false);
+        finish_save(Ok(()));
+        assert!(!next_save(), "the running mute replaces the older one");
+        finish_save(Ok(()));
+
+        click();
+        assert!(next_save(), "the mute is being saved");
+        finish_save(Err("disk full"));
+        wait(&|shown| shown.command_error.is_some());
+        worker.request_shutdown();
+        assert!(next_save(), "the shutdown tries the failed save again");
+        click();
+        finish_save(Ok(()));
+        wait(&|shown| shown.finished);
+        let last = worker.snapshot();
+        assert_eq!(last.command_error, None);
+        assert!(last.config.muted, "the shown mute is the saved one");
+        worker.join().expect("fixture backend exits normally");
+    }
     #[test]
     fn blocked_save_silences_output_and_coalesced_restart_discards_old_audio() {
         use channelbridge_core::controller::Backend;
-        use channelbridge_core::worker::{OutputGate, Worker};
+        use channelbridge_core::worker::Worker;
         use channelbridge_core::{Command, Config};
         use std::sync::mpsc;
         use std::time::Duration;
@@ -306,7 +511,7 @@ pub(crate) mod tests {
             }
         }
 
-        let selection = Selection::new(1, 2, Mode::Stereo, false)
+        let selection = Selection::new(1, 2, Mode::Stereo)
             .expect("both fixture channels fit the selection encoding");
         let routing = Arc::new(AtomicRouting::new(selection));
         let backend_routing = Arc::clone(&routing);
@@ -333,11 +538,12 @@ pub(crate) mod tests {
             fifo::stereo_queue(8192).expect("fixture capacity is a power of two");
         let processor = OutputProcessor::new(consumer, 48000, 48000, 1024)
             .expect("fixture target fits the queue and exceeds filter lookahead");
-        let mut callback = OutputCallback::new(processor, Arc::clone(&routing))
-            .expect("fixture can allocate callback scratch storage");
-        callback.output_gate = receive_gate
+        let gate = receive_gate
             .recv_timeout(timeout)
             .expect("worker installs the output gate at startup");
+        let callback = OutputCallback::new(processor, Arc::clone(&routing))
+            .expect("fixture can allocate callback scratch storage")
+            .with_output_gate(gate);
         let render = || {
             let mut samples = [[0.0_f32; 2]; 512];
             let mut buffer = AudioBufferList {
@@ -411,7 +617,7 @@ pub(crate) mod tests {
     }
     #[test]
     fn diagnostics_separate_buffering_from_active_audio_shortage() {
-        let selection = Selection::new(1, 2, Mode::Stereo, false)
+        let selection = Selection::new(1, 2, Mode::Stereo)
             .expect("fixture channel numbers are nonzero and within the selection encoding");
         let routing = Arc::new(AtomicRouting::new(selection));
         let generation = routing
@@ -489,7 +695,7 @@ pub(crate) mod tests {
     }
     #[test]
     fn mute_consumes_audio_and_stop_restart_cannot_replay_it() {
-        let selection = Selection::new(1, 2, Mode::Stereo, false)
+        let selection = Selection::new(1, 2, Mode::Stereo)
             .expect("fixture channel numbers are nonzero and within the selection encoding");
         let routing = Arc::new(AtomicRouting::new(selection));
         let generation = routing
@@ -529,15 +735,7 @@ pub(crate) mod tests {
             .expect("rendered fixture samples publish output peak statistics");
         assert!((peak[0] - 0.5).abs() < 0.0001);
         assert!((peak[1] - 0.25).abs() < 0.0001);
-        let muted = Selection::new(1, 2, Mode::Stereo, true)
-            .expect("fixture channel numbers are nonzero and within the selection encoding");
-        assert_eq!(
-            routing
-                .configure(muted, true, false)
-                .expect("fixture selection is encodable and generation space is not exhausted")
-                .generation,
-            generation
-        );
+        callback.output_gate.set_muted(true);
         let fresh = [StereoFrame::new(-0.25, -0.125); 512];
         for _ in 0..32 {
             assert_eq!(producer.push_generation(&fresh, generation), 512);
@@ -548,11 +746,7 @@ pub(crate) mod tests {
             }
             assert_eq!(samples[511], [0.0; 2]);
         }
-        routing
-            .configure(
-                selection, /* sending */ true, /* overview */ false,
-            )
-            .expect("fixture selection is encodable and generation space is not exhausted");
+        callback.output_gate.set_muted(false);
         assert_eq!(callback.stats().peak, Some([0.0; 2]));
         let _ = producer.push_generation(&fresh, generation);
         // SAFETY: The fixture owns the complete stereo descriptor and exclusively

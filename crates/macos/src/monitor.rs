@@ -163,14 +163,7 @@ pub fn run(duration: Duration) -> Result<Report, Box<dyn Error>> {
         return Err("microphone permission is not authorized".into());
     }
     let inventory = devices::list()?;
-    let mut matches = inventory
-        .iter()
-        .filter_map(|entry| entry.as_ref().ok())
-        .filter(|device| device.uid == channelbridge_contract::TEST_DEVICE_UID);
-    let device = matches.next().ok_or("Rust test driver is not loaded")?;
-    if matches.next().is_some() {
-        return Err("duplicate Rust test UID".into());
-    }
+    let device = devices::find(&inventory, channelbridge_contract::TEST_DEVICE_UID)?;
     let formats = devices::streams(device.id, hal_abi::fourcc(b"inpt"))?
         .into_iter()
         .map(|stream| stream.virtual_format)

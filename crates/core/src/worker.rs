@@ -45,8 +45,19 @@ const STOP_FENCE: u8 = 4;
 pub struct OutputGate {
     intent: Arc<AtomicU8>,
     quit: Arc<AtomicBool>,
+    muted: Arc<AtomicBool>,
 }
 impl OutputGate {
+    /// The only mute state of a running worker.
+    #[must_use]
+    pub fn muted(&self) -> bool {
+        self.muted.load(Ordering::Acquire)
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Ordering::Release);
+    }
+
     #[must_use]
     pub fn blocked(&self) -> bool {
         self.quit.load(Ordering::Acquire) || self.intent.load(Ordering::Acquire) & STOP_FENCE != 0
@@ -56,6 +67,7 @@ pub struct Worker {
     commands: Arc<Mutex<Option<SyncSender<Command>>>>,
     intent: Arc<AtomicU8>,
     quit: Arc<AtomicBool>,
+    output_gate: OutputGate,
     system_events: SystemEvents,
     snapshot: Arc<Mutex<Snapshot>>,
     completion: Arc<AtomicU8>,
@@ -163,6 +175,23 @@ fn apply_command<B: Backend>(
     }
     previous_uid != controller.config().device_uid
 }
+/// Saves the running mute for the next launch, if the stored one differs.
+/// A failure waits for the next change or for the shutdown, not for the next turn.
+fn save_mute<B: Backend>(
+    controller: &mut Controller<B>,
+    muted: bool,
+    failure: &mut Option<String>,
+) {
+    if controller.config().muted == muted {
+        *failure = None;
+    } else if failure.is_none() {
+        let config = Config {
+            muted,
+            ..controller.config().clone()
+        };
+        *failure = controller.persist_configuration(config).err();
+    }
+}
 #[must_use]
 fn finish_shutdown<B: Backend>(
     controller: &mut Controller<B>,
@@ -264,6 +293,11 @@ impl Worker {
         let commands = Arc::new(Mutex::new(Some(sender)));
         let intent = Arc::new(AtomicU8::new(0));
         let quit = Arc::new(AtomicBool::new(false));
+        let output_gate = OutputGate {
+            intent: Arc::clone(&intent),
+            quit: Arc::clone(&quit),
+            muted: Arc::new(AtomicBool::new(config.muted)),
+        };
         let completion = Arc::new(AtomicU8::new(Completion::Running as u8));
         let thread_completion = Arc::clone(&completion);
         let initial_config = config.clone();
@@ -290,6 +324,7 @@ impl Worker {
         let shared = Arc::clone(&snapshot);
         let requested = Arc::clone(&intent);
         let exiting = Arc::clone(&quit);
+        let running_gate = output_gate.clone();
         let lifecycle = system_events.clone();
         let admission = Arc::clone(&commands);
         let thread = thread::Builder::new()
@@ -310,12 +345,14 @@ impl Worker {
                             .try_iter()
                             .filter(|command| matches!(command, Command::Configure(_)))
                             .count() as u64;
+                        let unsaved =
+                            configuration_attempt != 0 || running_gate.muted() != config.muted;
                         publish(Snapshot {
                             state: CaptureState::Blocked,
                             config,
                             wanted_send: false,
                             error: Some(error.clone()),
-                            command_error: (configuration_attempt != 0).then_some(error),
+                            command_error: unsaved.then_some(error),
                             configuration_attempt,
                             finished: true,
                             audio: None,
@@ -329,14 +366,12 @@ impl Worker {
                         return;
                     }
                 };
-                backend.set_output_gate(OutputGate {
-                    intent: Arc::clone(&requested),
-                    quit: Arc::clone(&exiting),
-                });
+                backend.set_output_gate(running_gate.clone());
                 let mut controller = Controller::new(backend, config);
                 let start = Instant::now();
                 let mut next_tick = Instant::now();
                 let mut command_error = None;
+                let mut mute_error = None;
                 let mut configuration_attempt = 0;
                 let mut devices = Arc::<[crate::view::DeviceChoice]>::from([]);
                 let mut device_error = None;
@@ -489,12 +524,13 @@ impl Worker {
                         controller.tick(start.elapsed().as_millis().min(u64::MAX as u128) as u64);
                         next_tick = Instant::now() + Duration::from_millis(100);
                     }
+                    save_mute(&mut controller, running_gate.muted(), &mut mute_error);
                     publish(Snapshot {
                         state: controller.state(),
                         config: controller.config().clone(),
                         wanted_send: controller.wanted_send(),
                         error: controller.error().map(str::to_owned),
-                        command_error: command_error.clone(),
+                        command_error: command_error.clone().or_else(|| mute_error.clone()),
                         configuration_attempt,
                         finished: false,
                         audio: controller.audio_view(),
@@ -514,12 +550,14 @@ impl Worker {
                     &mut command_error,
                     &mut configuration_attempt,
                 );
+                mute_error = None;
+                save_mute(&mut controller, running_gate.muted(), &mut mute_error);
                 publish(Snapshot {
                     state: controller.state(),
                     config: controller.config().clone(),
                     wanted_send: false,
                     error: shutdown_error.or_else(|| controller.error().map(str::to_owned)),
-                    command_error,
+                    command_error: command_error.or(mute_error),
                     configuration_attempt,
                     finished: true,
                     audio: None,
@@ -535,6 +573,7 @@ impl Worker {
             commands,
             intent,
             quit,
+            output_gate,
             system_events,
             snapshot,
             completion,
@@ -585,6 +624,14 @@ impl Worker {
             }),
         }
     }
+    /// Mutes or unmutes the output at once. The control thread saves the mute later.
+    pub fn set_muted(&self, muted: bool) {
+        // Shutdown seals admission before its last save, so that save has every change.
+        let _admission = self.commands.lock();
+        if !self.quit.load(Ordering::Acquire) {
+            self.output_gate.set_muted(muted);
+        }
+    }
     #[must_use]
     pub fn system_events(&self) -> SystemEvents {
         self.system_events.clone()
@@ -628,6 +675,7 @@ impl Worker {
             }
         };
         value.finished = completed;
+        value.config.muted = self.output_gate.muted();
         value
     }
     /// Signal without blocking AppKit. Poll snapshot.finished before joining.
