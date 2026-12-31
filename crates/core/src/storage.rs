@@ -27,7 +27,7 @@ pub fn load_existing(path: &Path) -> io::Result<Option<Config>> {
 pub fn save(path: &Path, config: &Config) -> io::Result<()> {
     config
         .validate_selection()
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, format!("{error:?}")))?;
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
     let mut data = serde_json::to_vec_pretty(config).map_err(io::Error::other)?;
     data.push(b'\n');
     Publication::Settings.write(path, &data)
@@ -77,7 +77,12 @@ mod tests {
             left: 0,
             ..original.clone()
         };
-        assert!(super::save(&path, &invalid).is_err());
+        assert_eq!(
+            super::save(&path, &invalid)
+                .expect_err("channel zero is not a valid selection")
+                .to_string(),
+            "入力チャンネルは1以上を指定してください"
+        );
         assert_eq!(
             super::load(&path)
                 .expect("failed validation preserves the readable previously saved settings"),

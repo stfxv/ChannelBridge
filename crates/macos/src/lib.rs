@@ -1,4 +1,6 @@
 //! HAL client operations. This crate must never be linked into the HAL driver.
+// Format with `{}` (Display). Clippy checks only the print and write macros, not `format!`.
+#![cfg_attr(not(test), deny(clippy::use_debug))]
 #[cfg(target_os = "macos")]
 pub mod buffers;
 #[cfg(target_os = "macos")]

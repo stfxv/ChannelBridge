@@ -269,12 +269,15 @@ impl ShutdownError {
 }
 impl Display for ShutdownError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let text = |error: Option<crate::io::IoError>| {
+            error.map_or_else(|| "closed".into(), |error| error.to_string())
+        };
         write!(
             f,
-            "session shutdown failed; route stopped: {}; output: {:?}; input: {:?}; context retained: {}",
+            "session shutdown failed; route stopped: {}; output: {}; input: {}; context retained: {}",
             self.route_stopped,
-            self.output,
-            self.input,
+            text(self.output),
+            text(self.input),
             self.context_retained()
         )
     }
@@ -311,8 +314,10 @@ impl Display for StartupError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{}; cleanup: {:?}; callback context retained: {}",
-            self.cause, self.cleanup_errors, self.context_retained
+            "{}; cleanup: {}; callback context retained: {}",
+            self.cause,
+            self.cleanup_errors.join(", "),
+            self.context_retained
         )
     }
 }

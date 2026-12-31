@@ -16,7 +16,7 @@ if [[ "$archive" != /* ]]; then archive="$CHANNELBRIDGE_ROOT/$archive"; fi
 python3 - "$archive" <<'PY'
 import pathlib, sys, tarfile
 allowed = {'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'LICENSE',
-           'THIRD_PARTY_RUST.md', 'ARCHITECTURE.md', 'README.md', '.cargo',
+           'THIRD_PARTY_RUST.md', 'ARCHITECTURE.md', 'AGENTS.md', 'README.md', '.cargo',
            'crates', 'scripts', 'packaging', 'rust-vendor', 'tools',
            'rustfmt.toml', 'clippy.toml', 'verification'}
 with tarfile.open(sys.argv[1]) as archive:

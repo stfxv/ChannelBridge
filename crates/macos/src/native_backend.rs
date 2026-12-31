@@ -209,7 +209,7 @@ impl Opened<'_> {
             config.validate_available(source.input_channels)
         });
         if let Err(error) = channels {
-            return Verdict::Changed(format!("{error:?}"));
+            return Verdict::Changed(error.to_string());
         }
         let (input, output) = (hal_abi::fourcc(b"inpt"), hal_abi::fourcc(b"outp"));
         let source_streams = streams(self.source, input);
@@ -473,7 +473,7 @@ impl Backend for NativeBackend {
             .sum();
         config
             .validate_available(channels)
-            .map_err(|error| format!("{error:?}"))?;
+            .map_err(|error| error.to_string())?;
         session
             .routing
             .configure(selection(config)?, sending, overview)
