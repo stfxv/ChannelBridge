@@ -38,6 +38,7 @@ with tarfile.open(sys.argv[1]) as archive:
                      'rustfmt.toml', 'clippy.toml', 'tools/rust-style/Cargo.toml',
                      'tools/rust-style/Cargo.lock', 'tools/rust-style/src/main.rs',
                      'verification/Audio.lean', 'verification/Control.lean',
+                     'verification/Table.lean', 'verification/lifecycle.tsv',
                      'verification/README.md', 'verification/lean-toolchain']:
         if required not in names:
             sys.exit(f'Missing required source: {required}')

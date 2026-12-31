@@ -221,3 +221,23 @@ fn packet_growth_keeps_its_reserve_for_thirty_seconds() {
     eprintln!("512 to 4096 capture, 128 output, at least 30 seconds {after:?}");
     assert!(after.continuous(grown.output_frames), "{after:?}");
 }
+
+#[test]
+fn slightly_slow_source_clock_never_interrupts_playback() {
+    let nominal = Schedule {
+        input_rate: 8_000,
+        output_rate: 8_000,
+        capture_frames: 192,
+        output_frames: 64,
+        output_phase: 16,
+    };
+    let slow_source = Schedule {
+        input_rate: 7_992,
+        ..nominal
+    };
+    // The timeline always reports a source speed of 1.0, so only queue feedback can follow the
+    // slow clock. When that feedback is too weak, the queue first runs dry after 10 seconds.
+    let packets = (12 * u64::from(nominal.input_rate)).div_ceil(nominal.capture_frames as u64);
+    let observed = Timeline::new(nominal).run(slow_source, packets);
+    assert!(observed.continuous(nominal.output_frames), "{observed:?}");
+}

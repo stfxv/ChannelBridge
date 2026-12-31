@@ -684,6 +684,12 @@ mod tests {
             assert_eq!(worker.state(), CaptureState::Previewing);
             worker.backend.health_error = true;
             worker.tick(1003);
+            assert_eq!(worker.state(), CaptureState::Recovering);
+            assert_eq!(worker.error(), Some("output stopped advancing"));
+            assert_eq!(
+                worker.backend.closes, worker.backend.opens,
+                "a session whose callbacks stalled must not stay open"
+            );
             worker.backend.health_error = false;
             worker.tick(2003);
             assert!(!worker.wanted_send());
@@ -729,6 +735,38 @@ mod tests {
             );
             assert_eq!(worker.backend.opens, 1);
         }
+    }
+
+    #[test]
+    fn absent_input_is_retried_after_one_to_thirty_seconds_until_another_is_chosen() {
+        let mut worker = controller();
+        worker
+            .command(Command::PermissionChanged(true))
+            .expect("fixture controller has not received Quit");
+        worker.backend.negotiate_fail = true;
+        let mut attempts = Vec::new();
+        for now_ms in 0..=91000 {
+            let before = worker.backend.negotiations;
+            worker.tick(now_ms);
+            if worker.backend.negotiations > before {
+                attempts.push(now_ms);
+            }
+        }
+        assert_eq!(attempts, [0, 1000, 3000, 7000, 15000, 31000, 61000, 91000]);
+        worker.backend.negotiate_fail = false;
+        worker.backend.ready = true;
+        worker
+            .command(Command::Configure(Config {
+                device_uid: "other".into(),
+                ..worker.config().clone()
+            }))
+            .expect("fixture device and channels validate; fake save and teardown hooks succeed");
+        worker.tick(91001);
+        assert_eq!(
+            worker.state(),
+            CaptureState::Previewing,
+            "the new input must not wait for the absent one's retry"
+        );
     }
 
     #[test]
@@ -1286,6 +1324,7 @@ mod tests {
         worker
             .command(Command::Start)
             .expect("fixture controller has not received Quit");
+        assert_eq!(worker.state(), CaptureState::Sending);
         worker.backend.healthy = false;
         worker.tick(1030);
         worker.backend.healthy = true;
@@ -1319,5 +1358,105 @@ mod tests {
             .expect("fixture controller has not received Quit");
         worker.tick(100000);
         assert_eq!(worker.backend.opens, 1);
+    }
+    /// `verification/Table.lean` prints the table and explains its columns.
+    #[test]
+    fn every_lifecycle_row_matches_the_lean_model() {
+        let mut replayed = 0;
+        let mut deviations = Vec::new();
+        for row in include_str!("../../../verification/lifecycle.tsv").lines() {
+            let columns: Vec<&str> = row.split('\t').collect();
+            let [before, event, after] = columns[..] else {
+                panic!("a row has three columns: {row}");
+            };
+            let mut worker = controller_in(before);
+            apply_lifecycle_event(&mut worker, event);
+            let reached = lifecycle_bits(&worker);
+            if reached != after {
+                deviations.push(format!("{before} {event} {after}, not {reached}"));
+            }
+            replayed += 1;
+        }
+        assert_eq!(replayed, 540, "36 states with 15 events each");
+        // The model lets a teardown fail in any state. The controller has nothing to tear down
+        // while audio may not run, so it stays as it is.
+        // The model ignores an open that no negotiation preceded. The controller negotiates and
+        // opens in one tick when the rates already agree.
+        assert_eq!(
+            deviations,
+            [
+                "0000000 teardown 0001000, not 0000000",
+                "0000001 teardown 0001001, not 0000001",
+                "0100000 teardown 0101000, not 0100000",
+                "0100001 teardown 0101001, not 0100001",
+                "1000000 open 1000000, not 1000010",
+                "1000001 open 1000001, not 1000011",
+                "1100000 teardown 1101000, not 1100000",
+                "1100001 teardown 1101001, not 1100001",
+            ]
+        );
+    }
+    fn controller_in(lifecycle: &str) -> Controller<Fake> {
+        let bits: Vec<bool> = lifecycle.chars().map(|bit| bit == '1').collect();
+        assert_eq!(bits.len(), 7, "a lifecycle state has seven bits");
+        let mut worker = controller();
+        worker.permission = bits[0];
+        worker.suspended = bits[1];
+        worker.quitting = bits[2];
+        worker.teardown_failed = bits[3];
+        worker.pending = bits[4].then_some(());
+        worker.session = bits[5].then_some(());
+        worker.wanted_send = bits[6];
+        worker
+    }
+    fn lifecycle_bits(worker: &Controller<Fake>) -> String {
+        [
+            worker.permission,
+            worker.suspended,
+            worker.quitting,
+            worker.teardown_failed,
+            worker.pending.is_some(),
+            worker.session.is_some(),
+            worker.wanted_send,
+        ]
+        .map(|bit| if bit { '1' } else { '0' })
+        .iter()
+        .collect()
+    }
+    fn apply_lifecycle_event(worker: &mut Controller<Fake>, event: &str) {
+        use crate::SystemEvent;
+        let command = match event {
+            "negotiate" => return worker.tick(0),
+            "open" => {
+                worker.backend.ready = true;
+                return worker.tick(0);
+            }
+            // Whichever step the controller has reached fails.
+            "retry" | "teardown" => {
+                worker.backend.negotiate_fail = event == "retry";
+                worker.backend.ready = true;
+                worker.backend.open_fail = true;
+                worker.backend.retained_on_open_failure = event == "teardown";
+                worker.backend.healthy = false;
+                worker.backend.close_fail = event == "teardown";
+                return worker.tick(0);
+            }
+            "device" => Command::Configure(Config {
+                device_uid: "other".into(),
+                ..worker.config().clone()
+            }),
+            "sleep" => Command::System(SystemEvent::Sleep),
+            "quit" => Command::Quit,
+            "permission0" => Command::PermissionChanged(false),
+            "permission1" => Command::PermissionChanged(true),
+            "wake0" | "wake1" => Command::System(SystemEvent::Wake),
+            "reconnect0" | "reconnect1" => Command::InputReconnected,
+            "start" => Command::Start,
+            "stop" => Command::Stop,
+            _ => panic!("the controller has no counterpart for {event}"),
+        };
+        worker.config.auto_send_on_resume = matches!(event, "wake1" | "reconnect1");
+        let quitting = worker.quitting;
+        assert_eq!(worker.command(command).is_err(), quitting, "{event}");
     }
 }

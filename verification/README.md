@@ -1,19 +1,28 @@
 # ChannelBridge formal verification
 
-Run the proofs from the repository root with Lean 4.36.0. The
-`lean-toolchain` file selects that version when using Elan.
-
-```sh
-cd verification
-lean Audio.lean && lean Control.lean
-```
-
-Run the repository's Rust checks from its root with the Rust toolchain
-specified in `rust-toolchain.toml`.
+One command, run from the repository root, checks the proofs, the transition
+table, and the Rust code.
 
 ```sh
 bash scripts/test.sh
 ```
+
+It needs Lean 4.36.0. Elan selects that version from the `lean-toolchain` file.
+The command fails when Lean is missing or has another version, when a proof
+fails or produces any warning (`sorry` is one), and when `lifecycle.tsv` differs
+from what `Table.lean` prints. After an intended change to the lifecycle model,
+copy the generated `work/test/lean/lifecycle.tsv` over
+`verification/lifecycle.tsv`. Without Lean, `bash scripts/test-rust.sh` still
+runs the Rust checks of the test profile.
+
+## What the proofs check
+
+The proofs check the Lean models. They do not read the Rust code, so a change in
+Rust can break a proven property while every proof still passes. The only
+mechanical link is `lifecycle.tsv`, the complete transition table of the
+lifecycle model: a Rust test that replays it compares the controller with the
+model. Everything else in the table below relies on a person comparing the model
+with the Rust operation it names.
 
 ## Coverage
 
