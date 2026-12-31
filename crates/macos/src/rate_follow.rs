@@ -1,4 +1,4 @@
-//! Nonblocking control-thread rate negotiation for the separate test device.
+//! Nonblocking control-thread rate negotiation with the virtual device of this build.
 use crate::devices::{self, Error};
 use channelbridge_hal_abi as hal_abi;
 use channelbridge_hal_abi::ObjectId;

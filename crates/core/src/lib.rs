@@ -8,6 +8,7 @@ mod control;
 pub mod controller;
 pub mod diagnostics;
 mod file_publication;
+pub mod lamp;
 pub mod storage;
 pub mod view;
 pub mod worker;

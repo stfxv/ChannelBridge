@@ -5,8 +5,11 @@ use crate::Config;
 use crate::SystemEvent;
 use crate::controller::Backend;
 use crate::controller::Controller;
+use crate::lamp::Lamp;
+use crate::view::AudioView;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
@@ -15,6 +18,7 @@ use std::sync::mpsc::SyncSender;
 use std::sync::mpsc::TrySendError;
 use std::thread;
 use std::thread::JoinHandle;
+use std::thread::Thread;
 use std::time::Duration;
 use std::time::Instant;
 #[derive(Clone, Debug, PartialEq)]
@@ -27,6 +31,8 @@ pub struct Snapshot {
     /// Completed Configure attempts, including failed saves.
     pub configuration_attempt: u64,
     pub finished: bool,
+    /// False if `audio` and `diagnostics` were left out, because nobody watched.
+    pub watched: bool,
     pub audio: Option<crate::view::AudioView>,
     pub diagnostics: Option<crate::view::AudioDiagnostics>,
     pub retained_io_contexts: u64,
@@ -47,6 +53,7 @@ impl Snapshot {
             command_error: None,
             configuration_attempt: 0,
             finished: false,
+            watched: true,
             audio: None,
             diagnostics: None,
             retained_io_contexts: 0,
@@ -56,7 +63,56 @@ impl Snapshot {
             device_error: None,
         }
     }
+    /// What the windows and the menu show of this snapshot. They show a lamp for a level and at most a
+    /// warning for the counters. The rest differs at nearly every look and goes only into the exported
+    /// report, which reads the newest snapshot itself.
+    #[must_use]
+    fn shown(&self) -> impl PartialEq + '_ {
+        // Names every field, so that a new one does not compile until someone decides about it.
+        let Self {
+            state,
+            config,
+            wanted_send,
+            error,
+            command_error,
+            configuration_attempt,
+            finished,
+            watched,
+            audio,
+            diagnostics,
+            retained_io_contexts: _,
+            driver_diagnostics: _,
+            control_history: _,
+            devices,
+            device_error,
+        } = self;
+        let audio = audio.as_ref().map(|audio| {
+            let AudioView {
+                physical_inputs: _,
+                virtual_rate,
+                virtual_bits,
+                levels,
+            } = audio;
+            let lamps = levels.iter().map(|level| (level.channel, Lamp::of(level)));
+            (virtual_rate, virtual_bits, lamps.collect::<Vec<_>>())
+        });
+        let warned = diagnostics
+            .as_ref()
+            .is_some_and(|counters| counters.source_beyond_correction);
+        (
+            (state, config, wanted_send, finished, watched),
+            (error, command_error, configuration_attempt),
+            (devices, device_error, audio, warned),
+        )
+    }
 }
+/// The time between two looks at an open session. Commands and events do not wait for it.
+const TURN: Duration = Duration::from_millis(100);
+const INVENTORY_INTERVAL: Duration = Duration::from_secs(1);
+/// While someone watches, one turn in this many reads the levels and counters. A lamp lights at most
+/// that much later. The held peak has what falls between two reads.
+const LEVEL_TURNS: u64 = 2;
+
 const MANUAL_PENDING: u8 = 1;
 const MANUAL_START: u8 = 2;
 const STOP_FENCE: u8 = 4;
@@ -85,10 +141,31 @@ impl OutputGate {
         self.quit.load(Ordering::Acquire) || self.intent.load(Ordering::Acquire) & STOP_FENCE != 0
     }
 }
+/// Ends the control thread's sleep between two turns.
+#[derive(Clone, Default)]
+struct Wake(Arc<OnceLock<Thread>>);
+impl Wake {
+    /// Call this after the change that the control thread is to see. It looks at everything once
+    /// after it registers itself here, so an earlier change is not lost.
+    fn notify(&self) {
+        if let Some(thread) = self.0.get() {
+            thread.unpark();
+        }
+    }
+}
+type Observer = Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>;
+fn notify(observer: &Observer) {
+    if let Some(observer) = observer.get() {
+        observer();
+    }
+}
 pub struct Worker {
     commands: Arc<Mutex<Option<SyncSender<Command>>>>,
     intent: Arc<AtomicU8>,
     quit: Arc<AtomicBool>,
+    wake: Wake,
+    watched: Arc<AtomicBool>,
+    observer: Observer,
     output_gate: OutputGate,
     system_events: SystemEvents,
     snapshot: Arc<Mutex<Snapshot>>,
@@ -96,8 +173,8 @@ pub struct Worker {
     initial_config: Config,
     thread: Option<JoinHandle<()>>,
 }
-fn seal(commands: &Mutex<Option<SyncSender<Command>>>, quit: &AtomicBool) -> bool {
-    match commands.lock() {
+fn seal(commands: &Mutex<Option<SyncSender<Command>>>, quit: &AtomicBool, wake: &Wake) -> bool {
+    let sealed = match commands.lock() {
         Ok(mut admission) => {
             quit.store(true, Ordering::Release);
             admission.take().is_some()
@@ -106,7 +183,9 @@ fn seal(commands: &Mutex<Option<SyncSender<Command>>>, quit: &AtomicBool) -> boo
             quit.store(true, Ordering::Release);
             false
         }
-    }
+    };
+    wake.notify();
+    sealed
 }
 /// Notification callbacks only publish atomics; they never access UI or HAL.
 /// The latest sleep/wake state wins if notifications arrive before a worker turn.
@@ -115,6 +194,7 @@ fn seal(commands: &Mutex<Option<SyncSender<Command>>>, quit: &AtomicBool) -> boo
 pub struct SystemEvents {
     pending: Arc<AtomicU8>,
     quit: Arc<AtomicBool>,
+    wake: Wake,
 }
 impl SystemEvents {
     pub fn notify(&self, event: SystemEvent) {
@@ -134,6 +214,7 @@ impl SystemEvents {
                 self.pending.fetch_or(4, Ordering::Release);
             }
         }
+        self.wake.notify();
     }
     #[must_use]
     fn take(&self) -> (Option<SystemEvent>, bool) {
@@ -167,6 +248,7 @@ impl Completion {
 /// dropped the backend/session owners. Preserve join's panic result as well.
 struct WorkerExit {
     completion: Arc<AtomicU8>,
+    observer: Observer,
 }
 impl Drop for WorkerExit {
     fn drop(&mut self) {
@@ -176,6 +258,7 @@ impl Drop for WorkerExit {
             Completion::Finished
         };
         self.completion.store(completion as u8, Ordering::Release);
+        notify(&self.observer);
     }
 }
 fn apply_command<B: Backend>(
@@ -315,6 +398,9 @@ impl Worker {
         let commands = Arc::new(Mutex::new(Some(sender)));
         let intent = Arc::new(AtomicU8::new(0));
         let quit = Arc::new(AtomicBool::new(false));
+        let wake = Wake::default();
+        let watched = Arc::new(AtomicBool::new(true));
+        let observer = Observer::default();
         let output_gate = OutputGate {
             intent: Arc::clone(&intent),
             quit: Arc::clone(&quit),
@@ -326,6 +412,7 @@ impl Worker {
         let system_events = SystemEvents {
             pending: Arc::new(AtomicU8::new(0)),
             quit: Arc::clone(&quit),
+            wake: wake.clone(),
         };
         let snapshot = Arc::new(Mutex::new(Snapshot::blank(config.clone())));
         let shared = Arc::clone(&snapshot);
@@ -334,20 +421,29 @@ impl Worker {
         let running_gate = output_gate.clone();
         let lifecycle = system_events.clone();
         let admission = Arc::clone(&commands);
+        let waking = wake.clone();
+        let window_open = Arc::clone(&watched);
+        let changed = Arc::clone(&observer);
         let thread = thread::Builder::new()
             .name("channelbridge-control".into())
             .spawn(move || {
+                let _ = waking.0.set(thread::current());
                 let _exit = WorkerExit {
                     completion: thread_completion,
+                    observer: Arc::clone(&changed),
                 };
-                let publish = |value: Snapshot| match shared.lock() {
+                let store = |value: Snapshot| match shared.lock() {
                     Ok(mut snapshot) => *snapshot = value,
                     Err(_) => exiting.store(true, Ordering::Release),
+                };
+                let publish = |value: Snapshot| {
+                    store(value);
+                    notify(&changed);
                 };
                 let mut backend = match factory() {
                     Ok(backend) => backend,
                     Err(error) => {
-                        seal(&admission, &exiting);
+                        seal(&admission, &exiting, &waking);
                         let configuration_attempt = receiver
                             .try_iter()
                             .filter(|command| matches!(command, Command::Configure(_)))
@@ -378,10 +474,25 @@ impl Worker {
                 let mut input_presence = InputPresence::default();
                 let mut driver_diagnostics = None;
                 let mut held_command = None;
+                let mut was_watched = false;
+                let mut published: Option<Snapshot> = None;
+                let mut turns = 0_u64;
+                let mut audio = None;
+                let mut diagnostics = None;
                 'running: loop {
+                    // A signal that came since the last look ends this at once.
+                    let due = next_tick.min(next_inventory);
+                    thread::park_timeout(due.saturating_duration_since(Instant::now()));
+                    let mut levels_due = Instant::now() < due;
                     if exiting.load(Ordering::Acquire) {
                         break;
                     }
+                    let is_watched = window_open.load(Ordering::Acquire);
+                    if is_watched && !was_watched {
+                        levels_due = true;
+                        next_inventory = Instant::now();
+                    }
+                    was_watched = is_watched;
                     if apply_system_events(
                         &lifecycle,
                         &exiting,
@@ -395,44 +506,25 @@ impl Worker {
                     if exiting.load(Ordering::Acquire) {
                         break;
                     }
-                    match receiver.recv_timeout(Duration::from_millis(20)) {
-                        Ok(command) => {
-                            if exiting.load(Ordering::Acquire) {
-                                held_command = Some(command);
-                                break;
-                            }
-                            apply_queued_command(
-                                &mut controller,
-                                command,
-                                &mut command_error,
-                                &mut configuration_attempt,
-                                &mut input_presence,
-                            );
-                        }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    }
                     // Finite drain budget: UI bursts cannot starve health checks.
-                    for _ in 0..31 {
+                    for _ in 0..32 {
                         if exiting.load(Ordering::Acquire) {
                             break 'running;
                         }
-                        match receiver.try_recv() {
-                            Ok(command) => {
-                                if exiting.load(Ordering::Acquire) {
-                                    held_command = Some(command);
-                                    break 'running;
-                                }
-                                apply_queued_command(
-                                    &mut controller,
-                                    command,
-                                    &mut command_error,
-                                    &mut configuration_attempt,
-                                    &mut input_presence,
-                                );
-                            }
-                            Err(_) => break,
+                        let Ok(command) = receiver.try_recv() else {
+                            break;
+                        };
+                        if exiting.load(Ordering::Acquire) {
+                            held_command = Some(command);
+                            break 'running;
                         }
+                        apply_queued_command(
+                            &mut controller,
+                            command,
+                            &mut command_error,
+                            &mut configuration_attempt,
+                            &mut input_presence,
+                        );
                     }
                     if exiting.load(Ordering::Acquire) {
                         break;
@@ -450,7 +542,12 @@ impl Worker {
                     if exiting.load(Ordering::Acquire) {
                         break;
                     }
-                    if Instant::now() >= next_inventory {
+                    let inventory_due = Instant::now() >= next_inventory;
+                    if inventory_due {
+                        next_inventory = Instant::now() + INVENTORY_INTERVAL;
+                    }
+                    // Without a window, only the arrival or loss of a device matters.
+                    if inventory_due && (is_watched || controller.devices_changed()) {
                         let inventory = controller.devices();
                         if exiting.load(Ordering::Acquire) {
                             break;
@@ -475,6 +572,9 @@ impl Worker {
                         if exiting.load(Ordering::Acquire) {
                             break;
                         }
+                        next_inventory = Instant::now() + INVENTORY_INTERVAL;
+                    }
+                    if inventory_due && is_watched {
                         driver_diagnostics = controller.driver_diagnostics().map(|reading| {
                             crate::view::DriverDiagnostics {
                                 observed_worker_ms: start
@@ -485,7 +585,6 @@ impl Worker {
                                 reading,
                             }
                         });
-                        next_inventory = Instant::now() + Duration::from_secs(1);
                     }
                     if exiting.load(Ordering::Acquire) {
                         break;
@@ -521,27 +620,48 @@ impl Worker {
                     }
                     if Instant::now() >= next_tick {
                         controller.tick(start.elapsed().as_millis().min(u64::MAX as u128) as u64);
-                        next_tick = Instant::now() + Duration::from_millis(100);
+                        next_tick = Instant::now() + TURN;
+                        turns += 1;
+                        levels_due |= turns % LEVEL_TURNS == 0;
+                    }
+                    let state = controller.state();
+                    // Levels of a session that has just closed must not stay.
+                    levels_due |= published.as_ref().is_none_or(|last| last.state != state);
+                    if !is_watched {
+                        (audio, diagnostics) = (None, None);
+                    } else if levels_due {
+                        (audio, diagnostics) = (controller.audio_view(), controller.diagnostics());
                     }
                     save_mute(&mut controller, running_gate.muted(), &mut mute_error);
-                    publish(Snapshot {
-                        state: controller.state(),
+                    let current = Snapshot {
+                        state,
                         config: controller.config().clone(),
                         wanted_send: controller.wanted_send(),
                         error: controller.error().map(str::to_owned),
                         command_error: command_error.clone().or_else(|| mute_error.clone()),
                         configuration_attempt,
                         finished: false,
-                        audio: controller.audio_view(),
-                        diagnostics: controller.diagnostics(),
+                        watched: is_watched,
+                        audio: audio.clone(),
+                        diagnostics: diagnostics.clone(),
                         retained_io_contexts: controller.retained_io_contexts(),
                         driver_diagnostics: driver_diagnostics.clone(),
                         control_history: controller.history(),
                         devices: Arc::clone(&devices),
                         device_error: device_error.clone(),
-                    });
+                    };
+                    if published.as_ref() != Some(&current) {
+                        let visible = published
+                            .as_ref()
+                            .is_none_or(|last| last.shown() != current.shown());
+                        store(current.clone());
+                        if visible {
+                            notify(&changed);
+                        }
+                        published = Some(current);
+                    }
                 }
-                seal(&admission, &exiting);
+                seal(&admission, &exiting, &waking);
                 // Sealing waits for accepted sends, even if poison retains the sender.
                 let shutdown_error = finish_shutdown(
                     &mut controller,
@@ -568,6 +688,9 @@ impl Worker {
             commands,
             intent,
             quit,
+            wake,
+            watched,
+            observer,
             output_gate,
             system_events,
             snapshot,
@@ -581,7 +704,7 @@ impl Worker {
             return Err("control worker has stopped".into());
         }
         if matches!(command, Command::Quit) {
-            return if seal(&self.commands, &self.quit) {
+            return if seal(&self.commands, &self.quit, &self.wake) {
                 Ok(())
             } else {
                 Err("control worker has stopped".into())
@@ -591,6 +714,7 @@ impl Worker {
             Ok(admission) => admission,
             Err(_) => {
                 self.quit.store(true, Ordering::Release);
+                self.wake.notify();
                 return Err("control worker command admission is unavailable".into());
             }
         };
@@ -598,7 +722,7 @@ impl Worker {
             return Err("control worker has stopped".into());
         }
         let sender = admission.as_ref().ok_or("control worker has stopped")?;
-        match command {
+        let sent = match command {
             Command::System(event) => {
                 self.system_events.notify(event);
                 Ok(())
@@ -617,7 +741,9 @@ impl Worker {
                 TrySendError::Full(_) => "control command queue is full".into(),
                 TrySendError::Disconnected(_) => "control worker has stopped".into(),
             }),
-        }
+        };
+        self.wake.notify();
+        sent
     }
     /// Mutes or unmutes the output at once. The control thread saves the mute later.
     pub fn set_muted(&self, muted: bool) {
@@ -625,6 +751,24 @@ impl Worker {
         let _admission = self.commands.lock();
         if !self.quit.load(Ordering::Acquire) {
             self.output_gate.set_muted(muted);
+            self.wake.notify();
+        }
+    }
+    /// Whether someone looks at the levels, the diagnostics and the device list. While nobody
+    /// does, snapshots leave out the first two, and the list changes only with the devices.
+    /// A new worker is watched.
+    pub fn set_watched(&self, watched: bool) {
+        if self.watched.swap(watched, Ordering::AcqRel) != watched {
+            self.wake.notify();
+        }
+    }
+    /// Calls `observer` on the control thread after each change of the snapshot that a window or the
+    /// menu shows. New levels and counters that look the same are only stored, for the exported
+    /// report. The observer must return quickly. Only the first one counts.
+    pub fn observe(&self, observer: impl Fn() + Send + Sync + 'static) {
+        if self.observer.set(Box::new(observer)).is_ok() {
+            // The snapshot may have changed before.
+            notify(&self.observer);
         }
     }
     #[must_use]
@@ -651,6 +795,7 @@ impl Worker {
             }
             Err(_) => {
                 self.quit.store(true, Ordering::Release);
+                self.wake.notify();
                 Snapshot {
                     state: CaptureState::Blocked,
                     error: Some("control worker snapshot is unavailable".into()),
@@ -664,7 +809,7 @@ impl Worker {
     }
     /// Signal without blocking AppKit. Poll snapshot.finished before joining.
     pub fn request_shutdown(&self) {
-        seal(&self.commands, &self.quit);
+        seal(&self.commands, &self.quit, &self.wake);
     }
     pub fn join(mut self) -> thread::Result<()> {
         self.request_shutdown();
@@ -678,7 +823,7 @@ impl Drop for Worker {
     fn drop(&mut self) {
         // The worker still owns sessions while closing. Detaching its handle is
         // preferable to blocking the UI on an unresponsive device teardown.
-        seal(&self.commands, &self.quit);
+        seal(&self.commands, &self.quit, &self.wake);
     }
 }
 
@@ -1167,7 +1312,7 @@ mod tests {
     fn manual_stop_arriving_during_return_inventory_wins_before_open() {
         struct PresenceBackend {
             present: Arc<AtomicBool>,
-            inventory_count: Arc<AtomicUsize>,
+            refused: Arc<AtomicBool>,
             entered: mpsc::Sender<()>,
             release: Option<mpsc::Receiver<()>>,
             sends: Arc<Mutex<Vec<bool>>>,
@@ -1176,7 +1321,6 @@ mod tests {
             type Pending = ();
             type Session = ();
             fn devices(&mut self) -> Result<crate::view::DeviceInventory, String> {
-                self.inventory_count.fetch_add(1, Ordering::Release);
                 if !self.present.load(Ordering::Acquire) {
                     return Ok(crate::view::DeviceInventory::default());
                 }
@@ -1202,6 +1346,7 @@ mod tests {
                 if self.present.load(Ordering::Acquire) {
                     Ok(())
                 } else {
+                    self.refused.store(true, Ordering::Release);
                     Err("absent".into())
                 }
             }
@@ -1226,13 +1371,13 @@ mod tests {
             }
         }
         let present = Arc::new(AtomicBool::new(false));
-        let inventory_count = Arc::new(AtomicUsize::new(0));
+        let refused = Arc::new(AtomicBool::new(false));
         let sends = Arc::new(Mutex::new(Vec::new()));
         let (entered, entry) = mpsc::channel();
         let (release, gate) = mpsc::channel();
         let backend = PresenceBackend {
             present: Arc::clone(&present),
-            inventory_count: Arc::clone(&inventory_count),
+            refused: Arc::clone(&refused),
             entered,
             release: Some(gate),
             sends: Arc::clone(&sends),
@@ -1250,7 +1395,8 @@ mod tests {
             .send(Command::PermissionChanged(true))
             .expect("running worker has room for the initial permission command");
         let deadline = Instant::now() + Duration::from_secs(2);
-        while inventory_count.load(Ordering::Acquire) == 0 {
+        // The turn that refuses a session has read the inventory before, so it saw no input.
+        while !refused.load(Ordering::Acquire) {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(1));
         }
@@ -1570,5 +1716,308 @@ mod tests {
         }
         assert_eq!(worker.snapshot().state, CaptureState::Blocked);
         assert!(worker.join().is_err());
+    }
+
+    /// Counts what the worker asks for. The device list changes when the test says so.
+    #[derive(Default)]
+    struct Calls {
+        inventories: AtomicUsize,
+        turns: AtomicUsize,
+        devices_changed: AtomicBool,
+        /// The turn that finds the device lost. Zero stands for none.
+        lost_at: usize,
+        clipped: AtomicBool,
+    }
+    struct CountingBackend(Arc<Calls>, mpsc::Sender<bool>);
+    impl Backend for CountingBackend {
+        type Pending = ();
+        type Session = ();
+        fn devices_changed(&mut self) -> bool {
+            self.0.devices_changed.swap(false, Ordering::AcqRel)
+        }
+        fn devices(&mut self) -> Result<crate::view::DeviceInventory, String> {
+            self.0.inventories.fetch_add(1, Ordering::AcqRel);
+            Ok(crate::view::DeviceInventory::default())
+        }
+        fn audio_view(&self, _: &(), _: &Config, _: bool) -> Option<AudioView> {
+            // The numbers of a voice differ in every turn.
+            let quieter = self.0.turns.load(Ordering::Acquire) as f32 / 100.0;
+            let clipped = self.0.clipped.load(Ordering::Acquire);
+            Some(AudioView {
+                physical_inputs: Vec::new(),
+                virtual_rate: 48_000,
+                virtual_bits: 32,
+                levels: vec![crate::view::InputLevel {
+                    channel: 1,
+                    fresh: true,
+                    current_dbfs: Some(-30.0 - quieter),
+                    held_dbfs: Some(if clipped { 0.0 } else { -20.0 - quieter }),
+                }],
+            })
+        }
+        fn diagnostics(&self, _: &()) -> Option<crate::view::AudioDiagnostics> {
+            // A running stream counts on, so every turn has another value.
+            Some(crate::view::AudioDiagnostics {
+                capture_callbacks: self.0.turns.load(Ordering::Acquire) as u64,
+                ..Default::default()
+            })
+        }
+        fn save(&mut self, config: &Config) -> Result<(), String> {
+            self.1.send(config.muted).map_err(|error| error.to_string())
+        }
+        fn negotiate(&mut self, _: &Config) -> Result<(), String> {
+            Ok(())
+        }
+        fn ready(&mut self, _: &()) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn open(&mut self, _: &Config) -> Result<(), String> {
+            Ok(())
+        }
+        fn healthy(&mut self, _: &(), _: &Config) -> Result<bool, String> {
+            let turn = self.0.turns.fetch_add(1, Ordering::AcqRel) + 1;
+            if turn == self.0.lost_at {
+                return Err("the device is gone".into());
+            }
+            Ok(true)
+        }
+        fn route(&mut self, _: &(), _: &Config, _: bool, _: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn close(&mut self, _: ()) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn levels_disappear_together_with_their_session() {
+        // Only one of two turns in a row reads the levels.
+        for lost_at in [3, 4] {
+            let calls = Calls {
+                lost_at,
+                ..Calls::default()
+            };
+            let (saves, _saved) = mpsc::channel();
+            let backend = CountingBackend(Arc::new(calls), saves);
+            let config = Config {
+                device_uid: "source".into(),
+                ..Config::default()
+            };
+            let worker = Worker::spawn(config, move || Ok(backend)).expect("fixture worker");
+            let (changed, changes) = mpsc::channel();
+            worker.observe(move || {
+                let _ = changed.send(());
+            });
+            worker
+                .send(Command::PermissionChanged(true))
+                .expect("the queue has room");
+            worker.send(Command::Start).expect("start skips the queue");
+            let mut shown = false;
+            loop {
+                changes
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("the worker reports each change");
+                let snapshot = worker.snapshot();
+                if snapshot.state == CaptureState::Sending {
+                    shown |= snapshot.diagnostics.is_some();
+                } else if shown {
+                    assert_eq!(snapshot.diagnostics, None, "lost at turn {lost_at}");
+                    break;
+                }
+            }
+            worker.join().expect("fixture worker shutdown");
+        }
+    }
+
+    #[test]
+    fn the_windows_show_every_change_but_that_of_a_number() {
+        let level = |channel, held| crate::view::InputLevel {
+            channel,
+            fresh: true,
+            current_dbfs: Some(held),
+            held_dbfs: Some(held),
+        };
+        let shown = Snapshot {
+            audio: Some(AudioView {
+                physical_inputs: Vec::new(),
+                virtual_rate: 48_000,
+                virtual_bits: 32,
+                levels: vec![level(1, -20.0), level(2, -20.0)],
+            }),
+            diagnostics: Some(crate::view::AudioDiagnostics::default()),
+            ..Snapshot::blank(Config::default())
+        };
+        let differs = |change: &dyn Fn(&mut Snapshot)| {
+            let mut other = shown.clone();
+            change(&mut other);
+            assert_ne!(other, shown, "each case changes something");
+            shown.shown() != other.shown()
+        };
+        fn audio(snapshot: &mut Snapshot) -> &mut AudioView {
+            snapshot.audio.as_mut().expect("the fixture has levels")
+        }
+        fn counters(snapshot: &mut Snapshot) -> &mut crate::view::AudioDiagnostics {
+            let counters = snapshot.diagnostics.as_mut();
+            counters.expect("the fixture has counters")
+        }
+        assert!(!differs(&|other| audio(other).levels[0] = level(1, -30.0)));
+        assert!(!differs(&|other| counters(other).capture_callbacks = 7));
+        assert!(!differs(&|other| other.retained_io_contexts = 7));
+        assert!(differs(&|other| audio(other).levels[0] = level(1, -50.0)));
+        assert!(differs(&|other| audio(other).levels[1].fresh = false));
+        assert!(differs(&|other| audio(other).levels.swap(0, 1)));
+        assert!(differs(&|other| audio(other).virtual_rate = 44_100));
+        assert!(differs(&|other| other.audio = None));
+        assert!(differs(
+            &|other| counters(other).source_beyond_correction = true
+        ));
+        assert!(differs(&|other| other.config.left = 7));
+        assert!(differs(&|other| other.device_error = Some("partial".into())));
+        assert!(differs(&|other| other.watched = false));
+    }
+
+    #[test]
+    fn requests_do_not_wait_for_the_next_turn() {
+        let (saves, saved) = mpsc::channel();
+        let backend = CountingBackend(Arc::default(), saves);
+        let config = Config {
+            device_uid: "source".into(),
+            ..Config::default()
+        };
+        let worker = Worker::spawn(config.clone(), move || Ok(backend)).expect("fixture worker");
+        let until = |worker: &Worker, reached: &dyn Fn(&Snapshot) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !reached(&worker.snapshot()) {
+                assert!(Instant::now() < deadline, "the request has an effect");
+                thread::sleep(Duration::from_micros(200));
+            }
+        };
+        // Without a signal, a request is served in a turn. The next request follows at once, so it
+        // waits for a whole turn. A loaded machine can delay some requests, but not half of them.
+        let prompt = |name: &str, serve: &dyn Fn(bool)| {
+            let mut waits = (0..12)
+                .map(|round| {
+                    let asked = Instant::now();
+                    serve(round % 2 == 0);
+                    asked.elapsed()
+                })
+                .collect::<Vec<_>>();
+            waits.sort();
+            assert!(waits[waits.len() / 2] < TURN / 4, "{name}: {waits:?}");
+        };
+        worker
+            .send(Command::PermissionChanged(true))
+            .expect("the queue has room");
+        until(&worker, &|snapshot| {
+            snapshot.state == CaptureState::Previewing
+        });
+        prompt("start and stop", &|start| {
+            let command = if start { Command::Start } else { Command::Stop };
+            worker.send(command).expect("both skip the queue");
+            until(&worker, &|snapshot| snapshot.wanted_send == start);
+        });
+        prompt("configure", &|other| {
+            let right = if other { 3 } else { 2 };
+            let command = Command::Configure(Config {
+                right,
+                ..config.clone()
+            });
+            worker.send(command).expect("the queue has room");
+            until(&worker, &|snapshot| snapshot.config.right == right);
+        });
+        while saved.try_recv().is_ok() {}
+        prompt("mute", &|muted| {
+            worker.set_muted(muted);
+            let stored = saved.recv_timeout(Duration::from_secs(3));
+            assert_eq!(stored, Ok(muted));
+        });
+        prompt("sleep and wake", &|sleep| {
+            let event = if sleep {
+                SystemEvent::Sleep
+            } else {
+                SystemEvent::Wake
+            };
+            worker.system_events().notify(event);
+            until(&worker, &|snapshot| {
+                (snapshot.state == CaptureState::Suspended) == sleep
+            });
+        });
+        prompt("watch", &|watched| {
+            worker.set_watched(!watched);
+            until(&worker, &|snapshot| snapshot.watched != watched);
+        });
+        worker.join().expect("fixture worker shutdown");
+        prompt("shutdown", &|_| {
+            let backend = CountingBackend(Arc::default(), mpsc::channel().0);
+            let worker =
+                Worker::spawn(Config::default(), move || Ok(backend)).expect("fixture worker");
+            // The thread sleeps after its first turn.
+            thread::sleep(Duration::from_millis(5));
+            worker.request_shutdown();
+            until(&worker, &|snapshot| snapshot.finished);
+        });
+    }
+
+    #[test]
+    fn a_worker_that_nobody_watches_still_looks_after_the_session_and_reports_only_changes() {
+        let calls = Arc::new(Calls::default());
+        let (saves, _saved) = mpsc::channel();
+        let backend = CountingBackend(Arc::clone(&calls), saves);
+        let config = Config {
+            device_uid: "source".into(),
+            ..Config::default()
+        };
+        let worker = Worker::spawn(config, move || Ok(backend)).expect("fixture worker");
+        let (changed, changes) = mpsc::channel();
+        worker.observe(move || {
+            let _ = changed.send(());
+        });
+        // Waits for a notification each time, so a missing one fails the test.
+        let wait = |reached: &dyn Fn(&Snapshot) -> bool| {
+            while !reached(&worker.snapshot()) {
+                changes
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("the worker reports each change");
+            }
+        };
+        worker
+            .send(Command::PermissionChanged(true))
+            .expect("the queue has room");
+        worker.send(Command::Start).expect("start skips the queue");
+        wait(&|snapshot| snapshot.state == CaptureState::Sending && snapshot.diagnostics.is_some());
+
+        worker.set_watched(false);
+        wait(&|snapshot| !snapshot.watched && snapshot.diagnostics.is_none());
+        while changes.try_recv().is_ok() {}
+        let turns = calls.turns.load(Ordering::Acquire);
+        let inventories = calls.inventories.load(Ordering::Acquire);
+        thread::sleep(INVENTORY_INTERVAL + 3 * TURN);
+        // A loaded machine makes fewer turns, never more.
+        let turned = calls.turns.load(Ordering::Acquire) - turns;
+        assert!((2..=15).contains(&turned), "{turned} turns");
+        assert_eq!(calls.inventories.load(Ordering::Acquire), inventories);
+        assert!(changes.try_recv().is_err(), "nothing changed");
+
+        calls.devices_changed.store(true, Ordering::Release);
+        let deadline = Instant::now() + 3 * INVENTORY_INTERVAL;
+        while calls.inventories.load(Ordering::Acquire) == inventories {
+            assert!(Instant::now() < deadline, "a new device is listed");
+            thread::sleep(Duration::from_millis(1));
+        }
+        worker.set_watched(true);
+        wait(&|snapshot| snapshot.watched && snapshot.diagnostics.is_some());
+        while changes.try_recv().is_ok() {}
+        let before = worker.snapshot();
+        thread::sleep(10 * TURN);
+        let after = worker.snapshot();
+        assert_ne!(after.audio, before.audio);
+        assert_ne!(after.diagnostics, before.diagnostics);
+        assert!(changes.try_recv().is_err(), "the windows look the same");
+        calls.clipped.store(true, Ordering::Release);
+        wait(&|snapshot| Lamp::of_channel(snapshot.audio.as_ref(), 1) == Lamp::Clipped);
+
+        worker.request_shutdown();
+        wait(&|snapshot| snapshot.finished);
+        worker.join().expect("fixture worker shutdown");
     }
 }

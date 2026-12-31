@@ -3,14 +3,14 @@
 //! floating-point loads/stores safe under concurrent HAL callbacks.
 use crate::{FramePosition, StereoFrame};
 #[cfg(feature = "model-check")]
-use loom::sync::atomic::{AtomicU64, Ordering};
+use loom::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(not(feature = "model-check"))]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+/// Two words per frame, so that a period of audio stays small in the cache.
 struct Slot {
-    sequence: AtomicU64,
-    generation: AtomicU64,
-    frame: AtomicU64,
+    /// Names the frame and the generation of the samples. Zero while they change.
+    tag: AtomicU64,
     stereo: AtomicU64,
 }
 
@@ -18,61 +18,30 @@ impl Slot {
     #[must_use]
     fn new() -> Self {
         Self {
-            sequence: AtomicU64::new(0),
-            generation: AtomicU64::new(0),
-            frame: AtomicU64::new(0),
+            tag: AtomicU64::new(0),
             stereo: AtomicU64::new(0),
         }
     }
 
-    #[must_use]
-    fn write(&self, generation: u64, frame: u64, value: StereoFrame) -> bool {
-        let sequence = self.sequence.load(Ordering::Acquire);
-        if sequence & 1 != 0 {
-            return false;
-        }
-        let Some(published_sequence) = sequence.checked_add(2) else {
-            return false;
-        };
-        if self
-            .sequence
-            .compare_exchange(
-                sequence,
-                sequence.wrapping_add(1),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_err()
-        {
-            return false;
-        }
-        // If a reader observes any field from this write, its acquire load also
-        // observes the preceding odd sequence. The final sequence check cannot
-        // then accept the previous even sequence with newly written data.
-        self.generation.store(generation, Ordering::Release);
-        self.frame.store(frame, Ordering::Release);
+    /// Writers take turns, and `tag` is not zero.
+    fn write(&self, tag: u64, value: StereoFrame) {
+        self.tag.store(0, Ordering::Relaxed);
+        // If a reader observes these samples, its acquire load also observes the zero tag. The
+        // second look at the tag cannot then accept the previous one with newly written data.
         self.stereo.store(
             StereoFrame::new(value.left, value.right).pack(),
             Ordering::Release,
         );
-        self.sequence.store(published_sequence, Ordering::Release);
-        true
+        self.tag.store(tag, Ordering::Release);
     }
 
     #[must_use]
-    fn read(&self, generation: u64, frame: u64) -> Option<StereoFrame> {
-        let before = self.sequence.load(Ordering::Acquire);
-        if before & 1 != 0 {
+    fn read(&self, tag: u64) -> Option<StereoFrame> {
+        if self.tag.load(Ordering::Acquire) != tag {
             return None;
         }
-        let stored_generation = self.generation.load(Ordering::Acquire);
-        let stored_frame = self.frame.load(Ordering::Acquire);
         let stereo = self.stereo.load(Ordering::Acquire);
-        let after = self.sequence.load(Ordering::Acquire);
-        if before != after || stored_generation != generation || stored_frame != frame {
-            return None;
-        }
-        Some(StereoFrame::unpack(stereo))
+        (self.tag.load(Ordering::Relaxed) == tag).then(|| StereoFrame::unpack(stereo))
     }
 }
 
@@ -85,6 +54,10 @@ pub struct Transfer {
 
 pub struct TimelineRing {
     slots: Vec<Slot>,
+    /// Bits of a tag that count how often the time line went around the ring. The generation has
+    /// the others. A ring of 65,536 frames leaves 27 bits for it.
+    lap_bits: u32,
+    writing: AtomicBool,
 }
 
 impl TimelineRing {
@@ -98,45 +71,55 @@ impl TimelineRing {
         let mut slots = Vec::new();
         slots.try_reserve_exact(capacity_frames).ok()?;
         slots.extend((0..capacity_frames).map(|_| Slot::new()));
-        Some(Self { slots })
+        let last_lap = FramePosition::MAX_EXACT / capacity_frames as u64;
+        Some(Self {
+            slots,
+            lap_bits: u64::BITS - last_lap.leading_zeros(),
+            writing: AtomicBool::new(false),
+        })
     }
 
-    #[must_use]
-    fn slot_index(&self, frame: u64) -> usize {
-        let capacity = self.slots.len();
-        if capacity.is_power_of_two() {
-            frame as usize & (capacity - 1)
+    /// The slots from `start` on with their tags, at most `count` and never past the last frame of
+    /// the time line. Empty for a generation that no tag can hold.
+    fn frames(
+        &self,
+        generation: u64,
+        start: FramePosition,
+        count: usize,
+    ) -> impl Iterator<Item = (&Slot, u64)> {
+        let capacity = self.slots.len() as u64;
+        let representable = generation != 0 && generation >> (u64::BITS - self.lap_bits) == 0;
+        let rest = FramePosition::MAX_EXACT - start.get() + 1;
+        let count = if representable {
+            rest.min(count as u64) as usize
         } else {
-            (frame % capacity as u64) as usize
-        }
+            0
+        };
+        let tag = (generation << self.lap_bits) | (start.get() / capacity);
+        let index = (start.get() % capacity) as usize;
+        let first = self.slots[index..].iter().map(move |slot| (slot, tag));
+        let laps = (1_u64..).flat_map(move |lap| {
+            self.slots
+                .iter()
+                .map(move |slot| (slot, tag.wrapping_add(lap)))
+        });
+        first.chain(laps).take(count)
     }
 
+    /// Writes nothing if the audio is longer than the ring, or while another write runs.
     pub fn write(&self, generation: u64, start: FramePosition, audio: &[StereoFrame]) -> Transfer {
-        let mut result = Transfer::default();
-        if generation == 0 || audio.len() > self.slots.len() {
-            result.missing = audio.len();
-            return result;
-        }
-        let indexed_input_frames = audio.iter().enumerate();
-        for (offset, value) in indexed_input_frames {
-            let Some(frame) = start
-                .get()
-                .checked_add(offset as u64)
-                .filter(|f| *f <= FramePosition::MAX_EXACT)
-            else {
-                result.missing += 1;
-                continue;
-            };
-            let index = self.slot_index(frame);
-            if let Some(slot) = self.slots.get(index) {
-                if slot.write(generation, frame, *value) {
-                    result.valid += 1;
-                } else {
-                    result.missing += 1;
-                }
+        let mut valid = 0;
+        if audio.len() <= self.slots.len() && !self.writing.swap(true, Ordering::Acquire) {
+            for ((slot, tag), value) in self.frames(generation, start, audio.len()).zip(audio) {
+                slot.write(tag, *value);
+                valid += 1;
             }
+            self.writing.store(false, Ordering::Release);
         }
-        result
+        Transfer {
+            valid,
+            missing: audio.len() - valid,
+        }
     }
 
     pub fn read(
@@ -145,28 +128,19 @@ impl TimelineRing {
         start: FramePosition,
         audio: &mut [StereoFrame],
     ) -> Transfer {
-        let mut result = Transfer::default();
-        let indexed_output_frames = audio.iter_mut().enumerate();
-        for (offset, out) in indexed_output_frames {
-            *out = StereoFrame::SILENCE;
-            let frame = start
-                .get()
-                .checked_add(offset as u64)
-                .filter(|f| *f <= FramePosition::MAX_EXACT);
-            let value = frame.and_then(|f| {
-                let index = self.slot_index(f);
-                self.slots
-                    .get(index)
-                    .and_then(|slot| slot.read(generation, f))
-            });
-            if let Some(value) = value.filter(|_| generation != 0) {
+        audio.fill(StereoFrame::SILENCE);
+        let mut valid = 0;
+        let frames = self.frames(generation, start, audio.len());
+        for ((slot, tag), out) in frames.zip(audio.iter_mut()) {
+            if let Some(value) = slot.read(tag) {
                 *out = value;
-                result.valid += 1;
-            } else {
-                result.missing += 1;
+                valid += 1;
             }
         }
-        result
+        Transfer {
+            valid,
+            missing: audio.len() - valid,
+        }
     }
 }
 
@@ -247,6 +221,22 @@ mod tests {
     }
 
     #[test]
+    fn a_generation_without_a_tag_stores_nothing() {
+        let ring = TimelineRing::new(65_536).expect("fixture capacity is within the ring limit");
+        let mut out = [StereoFrame::SILENCE];
+        for (generation, valid) in [
+            (0, 0),
+            (1, 1),
+            ((1 << 27) - 1, 1),
+            (1 << 27, 0),
+            (u64::MAX, 0),
+        ] {
+            assert_eq!(ring.write(generation, at(7), &[tone()]).valid, valid);
+            assert_eq!(ring.read(generation, at(7), &mut out).valid, valid);
+        }
+    }
+
+    #[test]
     fn readers_cannot_observe_torn_stereo_frames() {
         use std::sync::Arc;
         let ring = Arc::new(
@@ -289,14 +279,14 @@ mod model_tests {
         model.preemption_bound = Some(2);
         model.check(|| {
             let slot = Arc::new(Slot::new());
-            assert!(slot.write(1, 3, StereoFrame::new(1.0, -1.0)));
+            slot.write(3, StereoFrame::new(1.0, -1.0));
             let writer_slot = slot.clone();
             let writer = thread::spawn(move || {
-                assert!(writer_slot.write(2, 7, StereoFrame::new(2.0, -2.0)));
+                writer_slot.write(7, StereoFrame::new(2.0, -2.0));
             });
             let reader_slot = slot.clone();
             let reader = thread::spawn(move || {
-                if let Some(frame) = reader_slot.read(1, 3) {
+                if let Some(frame) = reader_slot.read(3) {
                     assert_eq!(frame, StereoFrame::new(1.0, -1.0));
                 }
             });

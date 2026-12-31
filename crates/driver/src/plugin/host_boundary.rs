@@ -222,9 +222,7 @@ unsafe extern "C" fn add_device_client(
         if !valid(driver) || device != DEVICE || info.is_null() {
             return BAD_OBJECT;
         }
-        // SAFETY: HAL supplies a ClientInfo valid for this callback.
-        let client = unsafe { info.read_unaligned() };
-        state::add_client(client.client_id)
+        0
     })
 }
 unsafe extern "C" fn remove_device_client(
@@ -236,8 +234,7 @@ unsafe extern "C" fn remove_device_client(
         if !valid(driver) || device != DEVICE || info.is_null() {
             return BAD_OBJECT;
         }
-        // SAFETY: HAL keeps the ClientInfo descriptor readable throughout this callback.
-        state::remove_client(unsafe { info.read_unaligned() }.client_id)
+        0
     })
 }
 unsafe extern "C" fn perform_configuration_change(
@@ -269,19 +266,19 @@ unsafe extern "C" fn abort_configuration_change(
     })
 }
 
-unsafe extern "C" fn start_io(driver: DriverRef, device: ObjectId, client: u32) -> i32 {
+unsafe extern "C" fn start_io(driver: DriverRef, device: ObjectId, _client: u32) -> i32 {
     guard(|| {
         if valid(driver) && device == DEVICE {
-            state::start(client)
+            state::start()
         } else {
             BAD_OBJECT
         }
     })
 }
-unsafe extern "C" fn stop_io(driver: DriverRef, device: ObjectId, client: u32) -> i32 {
+unsafe extern "C" fn stop_io(driver: DriverRef, device: ObjectId, _client: u32) -> i32 {
     guard(|| {
         if valid(driver) && device == DEVICE {
-            state::stop(client)
+            state::stop()
         } else {
             BAD_OBJECT
         }

@@ -2,8 +2,9 @@
 use crate::buffers;
 use crate::callback_gate::CallbackGate;
 use crate::source_clock::SourceClock;
+use channelbridge_audio::MAX_BLOCK;
 use channelbridge_audio::StereoFrame;
-use channelbridge_audio::output_processor::OutputProcessor;
+use channelbridge_audio::output_processor::{FADE_FRAMES, OutputProcessor, OutputTime};
 use channelbridge_audio::routing::AtomicRouting;
 use channelbridge_core::worker::OutputGate;
 use channelbridge_hal_abi::AudioBufferList;
@@ -11,8 +12,12 @@ use std::cell::UnsafeCell;
 use std::panic;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
+use std::sync::atomic::AtomicI64;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+
+/// The change of the mute gain per frame.
+const GAIN_STEP: f32 = 1.0 / FADE_FRAMES as f32;
 
 struct State {
     processor: OutputProcessor,
@@ -32,18 +37,23 @@ pub struct OutputCallback {
     priming_callbacks: AtomicU64,
     dropped_lookahead: AtomicU64,
     rendered_frames: AtomicU64,
+    copied_frames: AtomicU64,
     fifo_current: AtomicU64,
     fifo_min: AtomicU64,
     fifo_max: AtomicU64,
     buffered_target: AtomicU64,
     correction_ppm: AtomicU64,
+    /// Bits of a number that is not negative, or `u64::MAX` before a clock is steered.
+    clock_deviation_ppm: AtomicU64,
+    /// What `OutputProcessor::wanted_offset_ppb` last returned. `i64::MIN` stands for `None`.
+    wanted_offset_ppb: AtomicI64,
     /// Both channel peaks from one completed valid callback, packed together.
     peak: AtomicU64,
 }
 // SAFETY: State is Send and accessed only under the single-attempt exclusive
 // gate. Control code cannot obtain a reference to State; other fields are atomic.
 unsafe impl Sync for OutputCallback {}
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct OutputStats {
     pub callbacks: u64,
     /// Completed native buffer processing, including intentional preview silence.
@@ -54,11 +64,15 @@ pub struct OutputStats {
     pub priming_callbacks: u64,
     pub dropped_lookahead: u64,
     pub rendered_frames: u64,
+    /// Rendered frames that did not pass through the resampler.
+    pub copied_frames: u64,
     pub fifo_current: Option<u64>,
     pub fifo_min: Option<u64>,
     pub fifo_max: Option<u64>,
     pub buffered_target: u64,
     pub correction_ppm: Option<f64>,
+    /// The furthest that the virtual device's clock ran outside the offsets asked for.
+    pub clock_deviation_ppm: Option<f64>,
     pub peak: Option<[f32; 2]>,
     pub failed: bool,
 }
@@ -67,8 +81,8 @@ impl OutputCallback {
     #[must_use]
     pub fn new(processor: OutputProcessor, routing: Arc<AtomicRouting>) -> Option<Self> {
         let mut scratch = Vec::new();
-        scratch.try_reserve_exact(4096).ok()?;
-        scratch.resize(4096, StereoFrame::SILENCE);
+        scratch.try_reserve_exact(MAX_BLOCK).ok()?;
+        scratch.resize(MAX_BLOCK, StereoFrame::SILENCE);
         let buffered_target = processor.target_frames() as u64;
         Some(Self {
             source_clock: Arc::new(SourceClock::default()),
@@ -87,11 +101,14 @@ impl OutputCallback {
             priming_callbacks: AtomicU64::new(0),
             dropped_lookahead: AtomicU64::new(0),
             rendered_frames: AtomicU64::new(0),
+            copied_frames: AtomicU64::new(0),
             fifo_current: AtomicU64::new(0),
             fifo_min: AtomicU64::new(u64::MAX),
             fifo_max: AtomicU64::new(0),
             buffered_target: AtomicU64::new(buffered_target),
             correction_ppm: AtomicU64::new(f64::NAN.to_bits()),
+            clock_deviation_ppm: AtomicU64::new(u64::MAX),
+            wanted_offset_ppb: AtomicI64::new(i64::MIN),
             peak: AtomicU64::new(u64::MAX),
         })
     }
@@ -105,11 +122,16 @@ impl OutputCallback {
         self.output_gate = gate;
         self
     }
+    fn publish_offset(&self, processor: &OutputProcessor) {
+        let offset = processor.wanted_offset_ppb().map_or(i64::MIN, i64::from);
+        self.wanted_offset_ppb.store(offset, Ordering::Relaxed);
+    }
     #[must_use]
     pub fn stats(&self) -> OutputStats {
         let minimum = self.fifo_min.load(Ordering::Acquire);
         let observed = minimum != u64::MAX;
         let correction = f64::from_bits(self.correction_ppm.load(Ordering::Acquire));
+        let deviation = self.clock_deviation_ppm.load(Ordering::Relaxed);
         let peak = self.peak.load(Ordering::Acquire);
         let peak = [
             f32::from_bits(peak as u32),
@@ -123,20 +145,28 @@ impl OutputCallback {
             priming_callbacks: self.priming_callbacks.load(Ordering::Acquire),
             dropped_lookahead: self.dropped_lookahead.load(Ordering::Acquire),
             rendered_frames: self.rendered_frames.load(Ordering::Acquire),
+            copied_frames: self.copied_frames.load(Ordering::Acquire),
             fifo_current: observed.then(|| self.fifo_current.load(Ordering::Acquire)),
             fifo_min: observed.then_some(minimum),
             fifo_max: observed.then(|| self.fifo_max.load(Ordering::Acquire)),
             buffered_target: self.buffered_target.load(Ordering::Acquire),
             correction_ppm: correction.is_finite().then_some(correction),
+            clock_deviation_ppm: (deviation != u64::MAX).then(|| f64::from_bits(deviation)),
             peak: peak.iter().all(|value| value.is_finite()).then_some(peak),
             failed: self.gate.failed(),
         }
+    }
+    /// The offset that the virtual device's clock should have, in parts per billion. `None` means
+    /// that the clock is not to be touched.
+    #[must_use]
+    pub fn wanted_offset_ppb(&self) -> Option<i32> {
+        i32::try_from(self.wanted_offset_ppb.load(Ordering::Relaxed)).ok()
     }
     /// # Safety
     /// HAL grants exclusive writable ownership of the complete descriptor list
     /// and its native interleaved float32 stereo payload for this invocation.
     /// The context remains alive until the IOProc is deregistered.
-    pub unsafe fn process(&self, output: *mut AudioBufferList, source_speed: Option<f64>) {
+    pub unsafe fn process(&self, output: *mut AudioBufferList, time: Option<OutputTime>) {
         self.callbacks.fetch_add(1, Ordering::Relaxed);
         // Validate and silence even when processing is rejected. The caller's
         // exclusive output-buffer ownership does not depend on the DSP gate.
@@ -159,47 +189,44 @@ impl OutputCallback {
             state.processor.set_generation(route.generation);
             self.buffered_target
                 .store(state.processor.target_frames() as u64, Ordering::Release);
+            let source_speed = self.source_clock.speed(route.generation);
             if !route.sending || self.output_gate.blocked() {
+                state.processor.idle(output.len(), source_speed);
+                self.publish_offset(&state.processor);
                 state.gain = 0.0;
                 self.peak.store(0, Ordering::Release);
                 return;
             }
             let frames = &mut state.scratch[..output.len()];
             let fifo_before = state.processor.fifo_frames() as u64;
-            let report = state.processor.render(
-                frames,
-                source_speed.or_else(|| self.source_clock.speed(route.generation)),
-            );
+            let report = state.processor.render_at(frames, source_speed, time);
+            self.publish_offset(&state.processor);
             self.buffered_target
                 .store(state.processor.target_frames() as u64, Ordering::Release);
             // Muted callbacks still advance DSP and consume queued input.
             let target = if self.output_gate.muted() { 0.0 } else { 1.0 };
-            let output_samples = output.iter_mut().zip(frames.iter());
-            for (destination, frame) in output_samples {
-                if state.gain < target {
-                    state.gain = (state.gain + 1.0 / 64.0).min(target);
-                } else if state.gain > target {
-                    state.gain = (state.gain - 1.0 / 64.0).max(target);
-                }
+            let mut output_samples = output.iter_mut().zip(frames.iter());
+            while state.gain != target {
+                let Some((destination, frame)) = output_samples.next() else {
+                    break;
+                };
+                state.gain = if state.gain < target {
+                    (state.gain + GAIN_STEP).min(target)
+                } else {
+                    (state.gain - GAIN_STEP).max(target)
+                };
                 *destination = [frame.left * state.gain, frame.right * state.gain];
+            }
+            for (destination, frame) in output_samples {
+                *destination = [frame.left * target, frame.right * target];
             }
             // Stop may have arrived during the render, including a complete Stop/Start.
             if self.output_gate.blocked() || self.routing.load().generation != route.generation {
                 output.fill([0.0; 2]);
                 state.gain = 0.0;
             }
-            let peak = output.iter().try_fold([0.0_f32; 2], |peak, frame| {
-                frame
-                    .iter()
-                    .all(|value| value.is_finite())
-                    .then(|| [peak[0].max(frame[0].abs()), peak[1].max(frame[1].abs())])
-            });
-            self.peak.store(
-                peak.map_or(u64::MAX, |peak| {
-                    u64::from(peak[0].to_bits()) | (u64::from(peak[1].to_bits()) << 32)
-                }),
-                Ordering::Release,
-            );
+            self.peak
+                .store(peak(output).unwrap_or(u64::MAX), Ordering::Release);
             self.missing
                 .fetch_add(report.missing as u64, Ordering::Relaxed);
             if report.priming {
@@ -209,6 +236,8 @@ impl OutputCallback {
                 .fetch_add(report.dropped_lookahead as u64, Ordering::Relaxed);
             self.rendered_frames
                 .fetch_add(report.produced as u64, Ordering::Relaxed);
+            self.copied_frames
+                .fetch_add(report.copied as u64, Ordering::Relaxed);
             let fifo = state.processor.fifo_frames() as u64;
             self.fifo_current.store(fifo, Ordering::Relaxed);
             // Render may move the entire FIFO into interpolation history.
@@ -217,6 +246,10 @@ impl OutputCallback {
                 .fetch_max(fifo.max(fifo_before), Ordering::Relaxed);
             self.fifo_min
                 .fetch_min(fifo.min(fifo_before), Ordering::Release);
+            if let Some(deviation) = state.processor.clock_deviation_ppm() {
+                self.clock_deviation_ppm
+                    .store(deviation.to_bits(), Ordering::Relaxed);
+            }
             self.correction_ppm.store(
                 state.processor.correction_ppm().to_bits(),
                 Ordering::Release,
@@ -232,6 +265,22 @@ impl OutputCallback {
                 .fetch_add(output.len() as u64, Ordering::Relaxed);
         }
     }
+}
+
+/// The largest magnitude per side, both in one word, or `None` if a sample is not finite.
+#[must_use]
+fn peak(output: &[[f32; 2]]) -> Option<u64> {
+    // Without their sign, floating-point bits have the order of the values, and infinities and
+    // NaN come last. Integers let the compiler use vector instructions here.
+    let magnitude = |sample: f32| sample.abs().to_bits();
+    let [left, right] = output.iter().fold([0; 2], |peak, frame| {
+        [
+            magnitude(frame[0]).max(peak[0]),
+            magnitude(frame[1]).max(peak[1]),
+        ]
+    });
+    let finite = left.max(right) < f32::INFINITY.to_bits();
+    finite.then(|| u64::from(left) | (u64::from(right) << 32))
 }
 
 #[cfg(test)]

@@ -12,7 +12,9 @@ use super::host_boundary::UNKNOWN_PROPERTY;
 use super::host_boundary::UNSPECIFIED;
 use super::state;
 use super::system;
-use channelbridge_contract::{DEPLOYMENT, SUPPORTED_RATES};
+use channelbridge_contract::{
+    CLOCK_SELECTOR, ClockOffset, DEPLOYMENT, SUPPORTED_RATES, ZERO_TIMESTAMP_PERIOD,
+};
 use channelbridge_hal_abi as hal_abi;
 use channelbridge_hal_abi::DriverRef;
 use channelbridge_hal_abi::ObjectId;
@@ -44,6 +46,7 @@ enum Value {
     TranslateUid,
     Layout,
     Diagnostics,
+    ClockOffset,
     CustomProperties,
     Identity,
 }
@@ -59,9 +62,10 @@ impl Value {
             Self::Format => mem::size_of::<StreamFormat>() as u32,
             Self::Formats => SUPPORTED_RATES.len() as u32 * mem::size_of::<RangedFormat>() as u32,
             Self::Layout => 12,
-            Self::Diagnostics => mem::size_of::<CfRef>() as u32,
-            Self::CustomProperties => 24,
-            Self::Identity => mem::size_of::<CfRef>() as u32,
+            Self::Diagnostics | Self::ClockOffset | Self::Identity => {
+                mem::size_of::<CfRef>() as u32
+            }
+            Self::CustomProperties => 36,
         }
     }
 }
@@ -171,7 +175,7 @@ fn describe(object: ObjectId, address: PropertyAddress) -> Result<Value, i32> {
         s if s == hal_abi::fourcc(b"livn") || s == hal_abi::fourcc(b"cstb") => {
             Ok(Value::Integer(1))
         }
-        s if s == hal_abi::fourcc(b"goin") => Ok(Value::Integer(state::running())),
+        s if s == hal_abi::fourcc(b"goin") => Ok(Value::Integer(u32::from(state::running()))),
         s if s == hal_abi::fourcc(b"dflt") => Ok(Value::Integer(u32::from(address.scope == IN))),
         s if [
             hal_abi::fourcc(b"sflt"),
@@ -197,12 +201,13 @@ fn describe(object: ObjectId, address: PropertyAddress) -> Result<Value, i32> {
         s if s == hal_abi::fourcc(b"ctrl") => Ok(Value::Objects(&[])),
         s if s == hal_abi::fourcc(b"nsrt") => Ok(Value::Number(f64::from(state::rate()))),
         s if s == hal_abi::fourcc(b"nsr#") => Ok(Value::Rates),
-        s if s == hal_abi::fourcc(b"ring") => Ok(Value::Integer(super::ZERO_TIMESTAMP_PERIOD)),
+        s if s == hal_abi::fourcc(b"ring") => Ok(Value::Integer(ZERO_TIMESTAMP_PERIOD)),
         s if s == hal_abi::fourcc(b"clok") => Ok(Value::Integer(hal_abi::fourcc(b"raww"))),
         s if s == hal_abi::fourcc(b"dch2") => Ok(Value::Objects(&[1, 2])),
         s if s == hal_abi::fourcc(b"srnd") => Ok(Value::Layout),
         s if s == hal_abi::fourcc(b"capp") => Ok(Value::Text("")),
         s if s == hal_abi::fourcc(b"cbst") => Ok(Value::Diagnostics),
+        CLOCK_SELECTOR if address.scope == GLOBAL => Ok(Value::ClockOffset),
         s if s == channelbridge_contract::DRIVER_IDENTITY_SELECTOR => Ok(Value::Identity),
         _ => Err(UNKNOWN_PROPERTY),
     }
@@ -210,7 +215,7 @@ fn describe(object: ObjectId, address: PropertyAddress) -> Result<Value, i32> {
 
 #[must_use]
 fn settable(object: ObjectId, address: PropertyAddress) -> bool {
-    (object == DEVICE && address.selector == hal_abi::fourcc(b"nsrt"))
+    (object == DEVICE && [hal_abi::fourcc(b"nsrt"), CLOCK_SELECTOR].contains(&address.selector))
         || ([INPUT, OUTPUT].contains(&object)
             && [hal_abi::fourcc(b"sfmt"), hal_abi::fourcc(b"pft ")].contains(&address.selector))
 }
@@ -409,15 +414,19 @@ fn bytes(value: Value) -> Vec<u8> {
                 result.extend(v.to_ne_bytes());
             }
         }
+        Value::ClockOffset => result.extend(state::clock_offset().encode()),
         Value::CustomProperties => {
             // AudioServerPlugInCustomPropertyInfo: CFData property list / CFString, no qualifier.
-            // The host needs this descriptor to marshal our diagnostic property.
+            // The host needs this descriptor to marshal our own properties.
             for field in [
                 hal_abi::fourcc(b"cbst"),
                 hal_abi::fourcc(b"plst"),
                 0,
                 channelbridge_contract::DRIVER_IDENTITY_SELECTOR,
                 hal_abi::fourcc(b"cfst"),
+                0,
+                CLOCK_SELECTOR,
+                hal_abi::fourcc(b"plst"),
                 0,
             ] {
                 result.extend(field.to_ne_bytes());
@@ -500,8 +509,8 @@ pub(super) unsafe extern "C" fn get_data(
             return BAD_SIZE;
         }
         match value {
-            Value::Diagnostics => {
-                let Some(value) = system::data(&bytes(Value::Diagnostics)) else {
+            Value::Diagnostics | Value::ClockOffset => {
+                let Some(value) = system::data(&bytes(value)) else {
                     return UNSPECIFIED;
                 };
                 // SAFETY: checked pointer-sized output; caller owns the +1 CFData.
@@ -582,6 +591,19 @@ pub(super) unsafe extern "C" fn set_data(
         }
         if input.is_null() {
             return BAD_SIZE;
+        }
+        if a.selector == CLOCK_SELECTOR {
+            if size as usize != mem::size_of::<CfRef>() {
+                return BAD_SIZE;
+            }
+            // SAFETY: HAL keeps input readable for size bytes; the CFRef size was checked above.
+            let value = unsafe { input.cast::<CfRef>().read_unaligned() };
+            // SAFETY: The value is a borrowed CF object, or null, kept alive by HAL for this call.
+            let bytes = unsafe { system::data_bytes(value) };
+            let Some(offset) = bytes.and_then(|bytes: [u8; 8]| ClockOffset::decode(&bytes)) else {
+                return ILLEGAL;
+            };
+            return state::steer_clock(offset);
         }
         let rate = if object == DEVICE {
             if size != 8 {

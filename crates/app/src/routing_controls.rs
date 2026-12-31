@@ -1,4 +1,5 @@
 //! Main-thread routing controls preserve saved channels across hot-plugging.
+use crate::controls::enable;
 use channelbridge_core::{Config, Mode};
 use objc2::MainThreadMarker;
 use objc2::MainThreadOnly;
@@ -47,11 +48,12 @@ impl RoutingControls {
         }
     }
     pub fn update(&self, config: &Config, channels: u32, enabled: bool, menu_open: bool) {
-        self.left.setEnabled(enabled && channels > 0);
-        self.right
-            .setEnabled(enabled && channels > 0 && config.mode != Mode::Mono);
-        self.mode
-            .setEnabled(enabled && !config.device_uid.is_empty());
+        enable(&self.left, enabled && channels > 0);
+        enable(
+            &self.right,
+            enabled && channels > 0 && config.mode != Mode::Mono,
+        );
+        enable(&self.mode, enabled && !config.device_uid.is_empty());
         let changed = self
             .displayed
             .borrow()

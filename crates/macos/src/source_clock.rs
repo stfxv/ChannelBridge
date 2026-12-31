@@ -1,4 +1,5 @@
 //! Atomic publication of source speed together with its stream generation.
+use channelbridge_audio::drift::PLAUSIBLE_SPEEDS;
 use std::sync::atomic::{AtomicU64, Ordering};
 const SHIFT: u32 = 23;
 const MASK: u64 = (1 << SHIFT) - 1;
@@ -13,7 +14,7 @@ impl SourceClock {
             return false;
         }
         let encoded = speed
-            .filter(|speed| speed.is_finite() && (0.99..=1.01).contains(speed))
+            .filter(|speed| PLAUSIBLE_SPEEDS.contains(speed))
             .map(|speed| (CENTER + ((speed - 1.0) * SCALE).round() as i64) as u64)
             .unwrap_or(0);
         let old = self.0.load(Ordering::Acquire);

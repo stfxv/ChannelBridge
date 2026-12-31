@@ -40,6 +40,11 @@ does not express the guide's `try_new` naming rule exactly.
 need type-aware review. The spelling can itself be shadowed by a local type,
 so this finding requires review before changing behavior.
 
+`unnamed-number` reports a decimal literal in the code of `crates/audio/src`, apart from
+0, 0.5, 1 and 2. Move it to a constant. `undocumented-number` reports a constant with
+such a literal and no doc comment. Say there how the value was derived or measured, or
+that somebody chose it. Integers and test modules are not checked.
+
 Run the behavior fixtures with `cargo test --locked --manifest-path
 tools/rust-style/Cargo.toml`. The standalone manifest and lockfile isolate parser
 dependencies from every production crate. No nightly rustfmt setting is required.

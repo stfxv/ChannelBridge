@@ -4,13 +4,16 @@ use crate::capture::CaptureCallback;
 use crate::devices;
 use crate::devices::Stream;
 use crate::output::OutputCallback;
+use channelbridge_audio::MAX_BLOCK;
 use channelbridge_audio::capture_processor::CaptureProcessor;
 use channelbridge_audio::fifo;
 use channelbridge_audio::meters;
 use channelbridge_audio::meters::MeterReader;
-use channelbridge_audio::output_processor::OutputProcessor;
+use channelbridge_audio::output_processor::{OutputProcessor, SteerableClock};
 use channelbridge_audio::routing::AtomicRouting;
 use channelbridge_audio::routing::Selection;
+use channelbridge_contract::ClockOffset;
+use channelbridge_contract::ZERO_TIMESTAMP_PERIOD;
 use channelbridge_hal_abi as hal_abi;
 use channelbridge_hal_abi::ObjectId;
 use channelbridge_hal_abi::StreamFormat;
@@ -18,6 +21,12 @@ use std::error::Error;
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::sync::Arc;
+
+/// Audio that waits before the output, for packets that arrive late. Provisional: the margin that a
+/// real device needs has to be measured.
+const QUEUE_MILLISECONDS: usize = 16;
+/// Its least length in frames, for low rates.
+const SMALLEST_QUEUE: usize = 256;
 
 pub struct PreparedSession {
     pub capture: CaptureCallback,
@@ -27,6 +36,8 @@ pub struct PreparedSession {
     pub source_streams: Vec<Stream>,
     pub input_rate: u32,
     pub output_rate: u32,
+    /// Whether the output wants to steer the virtual device's clock.
+    steers_clock: bool,
 }
 impl PreparedSession {
     /// Caller chooses device IDs by explicit UID and checks they remain valid.
@@ -58,7 +69,9 @@ impl PreparedSession {
             .iter()
             .map(|stream| stream.virtual_format)
             .collect::<Vec<_>>();
-        let mut session = Self::from_formats(&input, &output, selection, ticks_per_second)?;
+        // A driver without this property keeps its nominal speed, and the app resamples.
+        let clock = devices::clock_offset(target).ok();
+        let mut session = Self::from_formats(&input, &output, selection, ticks_per_second, clock)?;
         session.source_streams = source_streams;
         Ok(session)
     }
@@ -67,6 +80,7 @@ impl PreparedSession {
         output: &[StreamFormat],
         selection: Selection,
         ticks_per_second: u64,
+        clock: Option<ClockOffset>,
     ) -> Result<Self, Box<dyn Error>> {
         let layout = CaptureLayout::try_new(input)?;
         if !selection.available(layout.channels()) {
@@ -96,10 +110,8 @@ impl PreparedSession {
         let routing = Arc::new(AtomicRouting::new(selection));
         let (writer, meters) = meters::meter_bank(layout.channels(), ticks_per_second)
             .ok_or("cannot allocate input meters")?;
-        // A provisional 16 ms input target. Actual latency/jitter margins must be
-        // measured, including driver's latency and filter history.
-        let target = (input_rate as usize * 16 / 1000).max(256);
-        let capacity = (target + 8192).next_power_of_two();
+        let target = (input_rate as usize * QUEUE_MILLISECONDS / 1000).max(SMALLEST_QUEUE);
+        let capacity = (target + 2 * MAX_BLOCK).next_power_of_two();
         let (producer, consumer) =
             fifo::stereo_queue(capacity).ok_or("cannot allocate input queue")?;
         let processor = CaptureProcessor::new(
@@ -111,8 +123,22 @@ impl PreparedSession {
         )
         .ok_or("cannot prepare capture")?;
         let capture = CaptureCallback::new(layout, processor);
-        let processor = OutputProcessor::new(consumer, input_rate, output_rate, target)
+        let mut processor = OutputProcessor::new(consumer, input_rate, output_rate, target)
             .ok_or("cannot prepare rate conversion")?;
+        // Two different nominal rates always need the resampler.
+        let clock = clock.filter(|_| input_rate == output_rate);
+        if let Some(offset) = clock {
+            processor = processor
+                .steering(
+                    output_rate,
+                    SteerableClock {
+                        ticks_per_second,
+                        period_frames: ZERO_TIMESTAMP_PERIOD,
+                        offset_ppb: offset.ppb,
+                    },
+                )
+                .ok_or("cannot prepare the virtual device's clock")?;
+        }
         let output = OutputCallback::new(processor, Arc::clone(&routing))
             .ok_or("cannot allocate output storage")?
             .with_source_clock(capture.source_clock());
@@ -124,6 +150,7 @@ impl PreparedSession {
             source_streams: Vec::new(),
             input_rate,
             output_rate,
+            steers_clock: clock.is_some(),
         })
     }
 }
@@ -152,12 +179,13 @@ fn validate_input_buffer_size(
     }
     Ok(())
 }
-/// Development session, restricted to the separate Rust test device UID.
+/// One input device and the virtual device of this build, `contract::DEPLOYMENT`.
 /// Both IOProcs keep running for preview/stop; sending is controlled atomically.
 pub struct TestSession {
     pub(crate) source_id: ObjectId,
     pub(crate) target_id: ObjectId,
     pub(crate) rate: u32,
+    pub(crate) steers_clock: bool,
     pub(crate) virtual_streams: Vec<Stream>,
     capture: crate::io::Registration<CaptureCallback>,
     output: crate::io::Registration<OutputCallback>,
@@ -206,6 +234,7 @@ impl TestSession {
             source_id: source,
             target_id: target,
             rate: prepared.input_rate,
+            steers_clock: prepared.steers_clock,
             capture,
             output,
             routing: prepared.routing,
@@ -219,6 +248,10 @@ impl TestSession {
             self.capture.handler().stats(),
             self.output.handler().stats(),
         )
+    }
+    #[must_use]
+    pub(crate) fn wanted_offset_ppb(&self) -> Option<i32> {
+        self.output.handler().wanted_offset_ppb()
     }
     pub fn close(self) -> Result<(), ShutdownError> {
         let route = self.routing.load();
@@ -368,6 +401,7 @@ fn startup_error(cause: String, retained: bool, outcomes: Vec<crate::io::IoError
 #[cfg(test)]
 mod tests {
     use super::*;
+    use channelbridge_audio::output_processor::OutputTime;
     use channelbridge_audio::routing::Mode;
     #[test]
     fn input_buffer_limit_is_checked_before_callback_registration() {
@@ -476,7 +510,7 @@ mod tests {
         let selection =
             Selection::new(1, 2, Mode::Stereo).expect("channels one and two are encodable");
         let mut gaps = Vec::new();
-        for (rate, packet) in [
+        let packets = [
             (48_000, 64),
             (48_000, 128),
             (48_000, 256),
@@ -485,7 +519,13 @@ mod tests {
             (48_000, 4096),
             (44_100, 512),
             (96_000, 512),
-        ] {
+        ];
+        // With an old driver, and with one whose clock can be steered.
+        let clocks = [None, Some(ClockOffset::default())];
+        for ((rate, packet), clock) in packets
+            .into_iter()
+            .flat_map(|packet| clocks.map(|clock| (packet, clock)))
+        {
             let rate = f64::from(rate);
             let format = StreamFormat {
                 sample_rate: rate,
@@ -498,9 +538,14 @@ mod tests {
                 bits_per_channel: 32,
                 reserved: 0,
             };
-            let session =
-                PreparedSession::from_formats(&[format], &[format], selection, 1_000_000_000)
-                    .expect("matching native stereo formats are supported");
+            let session = PreparedSession::from_formats(
+                &[format],
+                &[format],
+                selection,
+                1_000_000_000,
+                clock,
+            )
+            .expect("matching native stereo formats are supported");
             session
                 .routing
                 .configure(
@@ -532,15 +577,24 @@ mod tests {
                         flags: 3,
                         ..Default::default()
                     };
+                    let arrived = hal_abi::AudioTimestamp {
+                        host_time: ((captured + late) * 1e9) as u64,
+                        ..time
+                    };
                     // SAFETY: The descriptor covers `incoming`, which outlives the session's use
-                    // of it together with the timestamp.
-                    unsafe { session.capture.process(&input, &time, &time) };
+                    // of it together with the timestamps.
+                    unsafe { session.capture.process(&input, &arrived, &time) };
                     packets += 1;
                 }
                 let mut outgoing = [[0.0; 2]; OUTPUT_FRAMES];
                 let mut output = stereo_buffer(&mut outgoing);
+                let now_tick = (now * 1e9) as u64;
+                let time = OutputTime {
+                    now_tick,
+                    device: Some(((block * OUTPUT_FRAMES) as u64, now_tick)),
+                };
                 // SAFETY: The descriptor covers `outgoing`, borrowed exclusively for this call.
-                unsafe { session.output.process(&mut output, None) };
+                unsafe { session.output.process(&mut output, Some(time)) };
                 heard.extend(outgoing);
             }
             let at_level = |frame: &[f32; 2]| {
@@ -554,10 +608,14 @@ mod tests {
             // The start fade and the filter's onset end well within 256 frames.
             let steady = &heard[started + 256..];
             if !steady.iter().all(at_level) {
-                gaps.push((rate, packet));
+                gaps.push((rate, packet, clock));
             }
+            // The exported diagnostics tell the owner which of the two paths plays.
+            let played = session.output.stats();
+            let copied = clock.map_or(0, |_| played.rendered_frames);
+            assert_eq!(played.copied_frames, copied, "{rate} {packet} {clock:?}");
         }
-        assert!(gaps.is_empty(), "gaps at (rate, packet): {gaps:?}");
+        assert!(gaps.is_empty(), "gaps at (rate, packet, clock): {gaps:?}");
     }
     #[test]
     fn preparation_preserves_rates_and_rejects_missing_channels() {
@@ -578,8 +636,10 @@ mod tests {
             sample_rate: 96000.0,
             ..format
         };
-        let prepared = PreparedSession::from_formats(&[format], &[output], selection, 24000000)
-            .expect("stereo float32 formats cover the selection and use supported positive rates");
+        let prepared =
+            PreparedSession::from_formats(&[format], &[output], selection, 24000000, None).expect(
+                "stereo float32 formats cover the selection and use supported positive rates",
+            );
         assert_eq!((prepared.input_rate, prepared.output_rate), (48000, 96000));
         assert!(!prepared.routing.load().sending);
         assert_eq!(prepared.routing.load().selection, selection);
@@ -631,6 +691,8 @@ mod tests {
         assert_eq!(prepared.output.stats().missing, 0);
         let missing = Selection::new(3, 1, Mode::Stereo)
             .expect("fixture channel numbers are nonzero and within the selection encoding");
-        assert!(PreparedSession::from_formats(&[format], &[output], missing, 24000000).is_err());
+        assert!(
+            PreparedSession::from_formats(&[format], &[output], missing, 24000000, None).is_err()
+        );
     }
 }

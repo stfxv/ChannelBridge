@@ -1,6 +1,8 @@
 //! Capture-owned routing, dry input meters, clock observations and FIFO writes.
 //! The HAL adapter supplies validated float samples, not OS pointers.
+use crate::Channel;
 use crate::FramePosition;
+use crate::MAX_BLOCK;
 use crate::StereoFrame;
 use crate::drift::ClockEstimator;
 use crate::drift::Observation;
@@ -24,9 +26,13 @@ pub struct CaptureReport {
     pub invalid_clock: bool,
     pub format_changed: bool,
     pub unavailable_channel: bool,
+    /// Every sample of the selected channels is exactly zero.
+    pub silent: bool,
     pub discontinuity: bool,
     pub generation: u64,
     pub speed: f64,
+    /// The speed over the last second without smoothing, once a second.
+    pub measured_speed: Option<f64>,
 }
 pub struct CaptureProcessor {
     routing: Arc<AtomicRouting>,
@@ -41,7 +47,7 @@ pub struct CaptureProcessor {
 impl CaptureProcessor {
     /// Takes ownership of the meter writer and queue producer for one callback.
     /// Returns `None` for a zero sample rate or tick frequency, or a failed
-    /// reservation of the 4096-frame scratch buffer.
+    /// reservation of the scratch buffer.
     #[must_use]
     pub fn new(
         routing: Arc<AtomicRouting>,
@@ -52,8 +58,8 @@ impl CaptureProcessor {
     ) -> Option<Self> {
         let clock = ClockEstimator::new(sample_rate, ticks_per_second)?;
         let mut scratch = Vec::new();
-        scratch.try_reserve_exact(4096).ok()?;
-        scratch.resize(4096, StereoFrame::SILENCE);
+        scratch.try_reserve_exact(MAX_BLOCK).ok()?;
+        scratch.resize(MAX_BLOCK, StereoFrame::SILENCE);
         Some(Self {
             routing,
             meters,
@@ -68,14 +74,14 @@ impl CaptureProcessor {
 
     /// now_tick is callback host time for meters; timestamp describes the first
     /// input sample for clock estimation. Preview and mute still update meters.
-    /// The sample accessor reads the current buffer by frame and channel.
-    pub fn process(
+    /// `channel` gives `frames` samples of each channel below `channels`.
+    pub fn process<'buffer>(
         &mut self,
         frames: usize,
         channels: usize,
         now_tick: u64,
         timestamp: Option<CaptureTimestamp>,
-        mut sample: impl FnMut(usize, usize) -> f32,
+        channel: impl Fn(usize) -> Option<Channel<'buffer>>,
     ) -> CaptureReport {
         let mut routing = self.routing.load();
         let mut report = CaptureReport {
@@ -91,13 +97,22 @@ impl CaptureProcessor {
             return report;
         }
         let selection = routing.selection;
-        for channel in 0..channels {
-            if routing.overview || channel == selection.left() || channel == selection.right() {
-                let mut peak = 0_f32;
-                for frame in 0..frames {
-                    peak = peak.max(frame::finite(sample(frame, channel)).abs());
-                }
-                self.meters.record(channel, peak, now_tick);
+        report.silent = true;
+        for index in 0..channels {
+            let selected = index == selection.left() || index == selection.right();
+            if routing.overview || selected {
+                let Some(samples) = channel(index) else {
+                    continue;
+                };
+                // Among finite values, the largest magnitude has the largest bits, and integers
+                // compare faster.
+                let peak = samples
+                    .iter()
+                    .map(|sample| frame::finite(sample).abs().to_bits())
+                    .max()
+                    .unwrap_or(0);
+                report.silent &= !selected || peak == 0;
+                self.meters.record(index, f32::from_bits(peak), now_tick);
             }
         }
         report.unavailable_channel = !selection.available(channels);
@@ -115,8 +130,10 @@ impl CaptureProcessor {
             {
                 self.pending_generation = true;
             }
-            if self.clock.observe(stamp.frame, stamp.host_tick) == Observation::Discontinuity {
-                self.pending_generation = true;
+            match self.clock.observe(stamp.frame, stamp.host_tick) {
+                Observation::Accumulating => {}
+                Observation::Updated { measured } => report.measured_speed = Some(measured),
+                Observation::Discontinuity => self.pending_generation = true,
             }
             self.expected_frame = stamp.frame.checked_add(frames as u64);
             self.had_clock = true;
@@ -145,22 +162,27 @@ impl CaptureProcessor {
         {
             return report;
         }
-        let output_frames = self.scratch.iter_mut().take(frames).enumerate();
-        for (index, out) in output_frames {
-            let left = sample(index, selection.left());
-            *out = match selection.mode() {
-                Mode::Mono => StereoFrame::new(left, left),
-                Mode::Stereo => StereoFrame::new(left, sample(index, selection.right())),
-                Mode::Mix => {
-                    let right = frame::finite(sample(index, selection.right()));
-                    let mixed = frame::finite(left).midpoint(right);
-                    StereoFrame::new(mixed, mixed)
-                }
+        // Mono has the left channel on both sides.
+        let sides = (channel(selection.left()), channel(selection.right()));
+        let (Some(left), Some(right)) = sides else {
+            report.unavailable_channel = true;
+            return report;
+        };
+        let output = &mut self.scratch[..frames];
+        for ((out, left), right) in output.iter_mut().zip(left.iter()).zip(right.iter()) {
+            *out = if selection.mode() == Mode::Mix {
+                let mixed = frame::finite(left).midpoint(frame::finite(right));
+                StereoFrame::new(mixed, mixed)
+            } else {
+                StereoFrame::new(left, right)
             };
         }
         report.written = self
             .producer
             .push_generation(&self.scratch[..frames], routing.generation);
+        if report.written != 0 {
+            self.producer.stamp(now_tick);
+        }
         report.overflow = frames - report.written;
         if report.overflow != 0 {
             // A full queue contains late audio. Retire that generation rather
@@ -183,6 +205,13 @@ mod tests {
     use crate::fifo;
     use crate::meters;
     use crate::routing::Selection;
+
+    fn interleaved<const CHANNELS: usize>(
+        frames: &[[f32; CHANNELS]],
+        channel: usize,
+    ) -> Option<Channel<'_>> {
+        Channel::new(&frames.as_flattened()[channel..], CHANNELS)
+    }
 
     #[test]
     fn capture_preserves_pcm_bits_and_rounds_mix_once() {
@@ -226,7 +255,7 @@ mod tests {
                     frame: start,
                     host_tick: start,
                 }),
-                |frame, channel| cases[frame][channel],
+                |channel| interleaved(&cases, channel),
             );
             assert_eq!(report.written, cases.len());
             let mut output = cases.map(|_| StereoFrame::SILENCE);
@@ -270,7 +299,9 @@ mod tests {
             frame: FramePosition::MAX_EXACT,
             host_tick: 0,
         };
-        let report = capture.process(1, 1, 0, Some(stamp), |_, _| -0.5);
+        let report = capture.process(1, 1, 0, Some(stamp), |channel| {
+            interleaved(&[[-0.5; 1]; 2], channel)
+        });
         assert!(!report.invalid_clock);
         assert_eq!(report.written, 1);
         let mut output = [StereoFrame::SILENCE];
@@ -282,7 +313,9 @@ mod tests {
         );
         assert_eq!(output, [StereoFrame::new(-0.5, -0.5)]);
 
-        let outside = capture.process(2, 1, 1, Some(stamp), |_, _| -0.5);
+        let outside = capture.process(2, 1, 1, Some(stamp), |channel| {
+            interleaved(&[[-0.5; 1]; 2], channel)
+        });
         assert!(outside.invalid_clock);
         assert_eq!(outside.written, 0);
         assert_eq!(consumer.available(), 0);
@@ -307,10 +340,10 @@ mod tests {
         .expect(
             "fixture rate and host frequency are nonzero; fixed callback scratch allocation fits",
         );
-        let empty = capture.process(0, 3, 0, None, |_, _| panic!("empty callback read"));
+        let empty = capture.process(0, 3, 0, None, |_| panic!("empty callback read"));
         assert!(!empty.format_changed && !empty.invalid_clock);
         assert_eq!(empty.generation, routing.load().generation);
-        let sample = |_: usize, channel: usize| [0.1, 0.3, -0.6][channel];
+        let sample = |channel| interleaved(&[[0.1, 0.3, -0.6]; 64], channel);
         let report = capture.process(
             64,
             3,
@@ -374,7 +407,7 @@ mod tests {
                 frame: 192,
                 host_tick: 192,
             }),
-            |frame, channel| [[0.0, f32::NAN, -0.5], [0.0, 0.5, f32::INFINITY]][frame][channel],
+            |channel| interleaved(&[[0.0, f32::NAN, -0.5], [0.0, 0.5, f32::INFINITY]], channel),
         );
         let mut mixed = [StereoFrame::SILENCE; 2];
         assert_eq!(
@@ -418,7 +451,7 @@ mod tests {
                 frame: 0,
                 host_tick: 0,
             }),
-            |_, _| 0.5,
+            |channel| interleaved(&[[0.5; 2]; 64], channel),
         );
         let before = routing.load().generation;
         let gap = capture.process(
@@ -429,7 +462,7 @@ mod tests {
                 frame: 192,
                 host_tick: 192,
             }),
-            |_, _| -0.2,
+            |channel| interleaved(&[[-0.2; 2]; 64], channel),
         );
         assert!(gap.discontinuity && gap.generation > before);
         let mut audio = [StereoFrame::SILENCE; 64];
@@ -449,7 +482,7 @@ mod tests {
                 frame: 256,
                 host_tick: 256,
             }),
-            |_, _| 0.9,
+            |channel| interleaved(&[[0.9; 2]; 64], channel),
         );
         assert!(unavailable.unavailable_channel && unavailable.written == 0);
         assert_eq!(consumer.available(), 0);

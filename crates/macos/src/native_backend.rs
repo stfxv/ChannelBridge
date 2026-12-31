@@ -1,9 +1,16 @@
 //! Native control backend for the selected deployment virtual microphone.
+use crate::capture::CaptureStats;
 use crate::devices;
+use crate::output::OutputStats;
+use crate::permission::PermissionWatch;
 use crate::rate_follow::RateFollow;
 use crate::rate_follow::Status;
 use crate::session::TestSession;
-use crate::stream_health::StreamHealth;
+use crate::session_monitor::LiveHal;
+use crate::session_monitor::SessionDevices;
+use crate::session_monitor::SessionMonitor;
+use crate::session_monitor::Turn;
+use channelbridge_audio::drift::{FOLLOWED_SPEEDS, PPM};
 use channelbridge_audio::routing::{Mode, Selection};
 use channelbridge_core::Config;
 use channelbridge_core::controller::Backend;
@@ -11,6 +18,7 @@ use channelbridge_core::storage;
 use channelbridge_hal_abi as hal_abi;
 use channelbridge_hal_abi::StreamFormat;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 #[link(name = "CoreAudio", kind = "framework")]
 unsafe extern "C" {
@@ -23,10 +31,12 @@ pub struct NativeBackend {
     settings: PathBuf,
     output_gate: channelbridge_core::worker::OutputGate,
     ticks_per_second: u64,
-    stream_health: StreamHealth,
+    monitor: SessionMonitor<LiveHal>,
+    /// The virtual device in the last inventory, or why there was none.
+    target: Result<hal_abi::ObjectId, String>,
 }
 impl NativeBackend {
-    pub fn try_new(settings: PathBuf) -> Result<Self, String> {
+    pub fn try_new(settings: PathBuf, permission: Arc<PermissionWatch>) -> Result<Self, String> {
         // SAFETY: AudioGetHostClockFrequency has no pointer or initialization preconditions.
         let frequency = unsafe { AudioGetHostClockFrequency() };
         if !frequency.is_finite()
@@ -42,7 +52,8 @@ impl NativeBackend {
             settings,
             output_gate: Default::default(),
             ticks_per_second: frequency as u64,
-            stream_health: StreamHealth::default(),
+            monitor: SessionMonitor::new(LiveHal, permission, frequency as u64),
+            target: Err("no inventory yet".into()),
         })
     }
 }
@@ -50,8 +61,53 @@ impl NativeBackend {
 pub fn spawn_worker(
     settings: PathBuf,
     config: Config,
+    permission: Arc<PermissionWatch>,
 ) -> std::io::Result<channelbridge_core::worker::Worker> {
-    channelbridge_core::worker::Worker::spawn(config, move || NativeBackend::try_new(settings))
+    channelbridge_core::worker::Worker::spawn(config, move || {
+        NativeBackend::try_new(settings, permission)
+    })
+}
+
+/// What the window shows and the report has.
+#[must_use]
+pub fn audio_diagnostics(
+    capture: &CaptureStats,
+    output: &OutputStats,
+) -> channelbridge_core::view::AudioDiagnostics {
+    let ppm = |speed: f64| (speed - 1.0) * PPM;
+    channelbridge_core::view::AudioDiagnostics {
+        capture_callbacks: capture.callbacks,
+        capture_rejected: capture.rejected,
+        capture_written_frames: capture.written,
+        capture_overflow_frames: capture.overflow,
+        capture_invalid_clock: capture.invalid_clock,
+        capture_discontinuities: capture.discontinuities,
+        capture_unavailable_channel: capture.unavailable_channel,
+        capture_clock_generation: capture.clock_generation,
+        observed_source_speed_ppm: capture.source_speed.map(ppm),
+        source_speed_range_ppm: capture.source_speed_range.map(|range| range.map(ppm)),
+        source_beyond_correction: capture
+            .source_speed
+            .is_some_and(|speed| !FOLLOWED_SPEEDS.contains(&speed)),
+        capture_failed: capture.failed,
+        output_callbacks: output.callbacks,
+        output_rejected: output.rejected,
+        output_missing_frames: output.missing,
+        output_priming_callbacks: output.priming_callbacks,
+        output_dropped_lookahead_frames: output.dropped_lookahead,
+        output_rendered_frames: output.rendered_frames,
+        output_copied_frames: output.copied_frames,
+        fifo_current_frames: output.fifo_current,
+        fifo_min_frames: output.fifo_min,
+        fifo_max_frames: output.fifo_max,
+        buffered_input_target_frames: output.buffered_target,
+        correction_ppm: output.correction_ppm,
+        virtual_clock_deviation_ppm: output.clock_deviation_ppm,
+        output_peak_dbfs: output
+            .peak
+            .map(|peak| peak.map(channelbridge_core::view::dbfs)),
+        output_failed: output.failed,
+    }
 }
 
 fn project_inventory(
@@ -253,11 +309,15 @@ impl Backend for NativeBackend {
     fn requested_rate(&self, pending: &RateFollow) -> Option<u32> {
         Some(pending.desired_rate())
     }
-    fn driver_diagnostics(&self) -> Option<channelbridge_core::view::DriverReading> {
+    fn driver_diagnostics(&mut self) -> Option<channelbridge_core::view::DriverReading> {
         use channelbridge_core::view::DriverReading;
-        Some(match crate::diagnostics::read_target_driver() {
-            Ok(counters) => {
-                let identity = crate::diagnostics::read_target_driver_identity();
+        let counters = self.target.clone().and_then(|target| {
+            let counters = crate::diagnostics::read_driver(target);
+            Ok((target, counters.map_err(|error| error.to_string())?))
+        });
+        Some(match counters {
+            Ok((target, counters)) => {
+                let identity = crate::diagnostics::read_driver_identity(target);
                 let (version, identity_error) = match identity {
                     Ok(version) => (Some(version), None),
                     Err(error) => (None, Some(error.to_string())),
@@ -273,9 +333,7 @@ impl Backend for NativeBackend {
                     invalid_timestamps: counters.invalid_timestamps,
                 }
             }
-            Err(error) => DriverReading::Unavailable {
-                error: error.to_string(),
-            },
+            Err(error) => DriverReading::Unavailable { error },
         })
     }
     fn diagnostics(
@@ -283,40 +341,27 @@ impl Backend for NativeBackend {
         session: &TestSession,
     ) -> Option<channelbridge_core::view::AudioDiagnostics> {
         let (capture, output) = session.stats();
-        Some(channelbridge_core::view::AudioDiagnostics {
-            capture_callbacks: capture.callbacks,
-            capture_rejected: capture.rejected,
-            capture_written_frames: capture.written,
-            capture_overflow_frames: capture.overflow,
-            capture_invalid_clock: capture.invalid_clock,
-            capture_discontinuities: capture.discontinuities,
-            capture_unavailable_channel: capture.unavailable_channel,
-            capture_clock_generation: capture.clock_generation,
-            observed_source_speed_ppm: capture
-                .source_speed
-                .map(|speed| (speed - 1.0) * 1_000_000.0),
-            capture_failed: capture.failed,
-            output_callbacks: output.callbacks,
-            output_rejected: output.rejected,
-            output_missing_frames: output.missing,
-            output_priming_callbacks: output.priming_callbacks,
-            output_dropped_lookahead_frames: output.dropped_lookahead,
-            output_rendered_frames: output.rendered_frames,
-            fifo_current_frames: output.fifo_current,
-            fifo_min_frames: output.fifo_min,
-            fifo_max_frames: output.fifo_max,
-            buffered_input_target_frames: output.buffered_target,
-            correction_ppm: output.correction_ppm,
-            output_peak_dbfs: output
-                .peak
-                .map(|peak| peak.map(channelbridge_core::view::dbfs)),
-            output_failed: output.failed,
-        })
+        Some(audio_diagnostics(&capture, &output))
+    }
+    fn devices_changed(&mut self) -> bool {
+        self.monitor.inventory_outdated()
     }
     fn devices(&mut self) -> Result<channelbridge_core::view::DeviceInventory, String> {
-        project_inventory(devices::list(), |id| {
-            devices::streams(id, hal_abi::fourcc(b"inpt"))
-        })
+        use channelbridge_core::view::InventoryCompleteness;
+        self.monitor.inventory_begins();
+        let list = devices::list();
+        self.target = match &list {
+            Ok(list) => devices::find(list, channelbridge_contract::DEPLOYMENT.device_uid)
+                .map(|device| device.id)
+                .map_err(|missing| missing.to_string()),
+            Err(error) => Err(error.to_string()),
+        };
+        let inventory =
+            project_inventory(list, |id| devices::streams(id, hal_abi::fourcc(b"inpt")))?;
+        if inventory.completeness == InventoryCompleteness::Complete {
+            self.monitor.inventory_complete();
+        }
+        Ok(inventory)
     }
 
     fn audio_view(
@@ -432,32 +477,48 @@ impl Backend for NativeBackend {
                 return Err(error.to_string());
             }
         };
-        self.stream_health.started(Instant::now());
+        let source_streams = session
+            .source_streams
+            .iter()
+            .map(|stream| stream.id)
+            .collect::<Vec<_>>();
+        self.monitor.opened(
+            &SessionDevices {
+                source: session.source_id,
+                target: session.target_id,
+                source_streams: &source_streams,
+                steerable: session.steers_clock,
+            },
+            Instant::now(),
+        );
         Ok(session)
     }
     fn healthy(&mut self, session: &TestSession, config: &Config) -> Result<bool, String> {
-        if !crate::permission::status().allowed() {
-            return Err("microphone permission was revoked".into());
-        }
-        let opened = Opened {
-            source: session.source_id,
-            target: session.target_id,
-            rate: f64::from(session.rate),
-            source_streams: &session.source_streams,
-            virtual_streams: &session.virtual_streams,
-        };
-        match opened.compare(devices::list(), config, devices::streams) {
-            Verdict::Changed(reason) => return Err(reason),
-            // The progress check below still ends a dead stream.
-            Verdict::Unchanged | Verdict::Unreadable => {}
-        }
         let (capture, output) = session.stats();
-        self.stream_health.check(
+        let turn = Turn {
             capture,
             output,
-            session.routing.load().sending,
-            Instant::now(),
-        )
+            wanted_offset_ppb: session.wanted_offset_ppb(),
+            sending: session.routing.load().sending,
+            now: Instant::now(),
+            // SAFETY: AudioGetCurrentHostTime has no pointer or initialization preconditions.
+            now_tick: unsafe { AudioGetCurrentHostTime() },
+        };
+        let compare = || {
+            let opened = Opened {
+                source: session.source_id,
+                target: session.target_id,
+                rate: f64::from(session.rate),
+                source_streams: &session.source_streams,
+                virtual_streams: &session.virtual_streams,
+            };
+            match opened.compare(devices::list(), config, devices::streams) {
+                Verdict::Changed(reason) => Err(reason),
+                Verdict::Unchanged => Ok(true),
+                Verdict::Unreadable => Ok(false),
+            }
+        };
+        self.monitor.turn(&turn, compare).map(|()| true)
     }
     fn route(
         &mut self,
@@ -478,7 +539,7 @@ impl Backend for NativeBackend {
             .routing
             .configure(selection(config)?, sending, overview)
             .ok_or("routing generation changed concurrently")?;
-        self.stream_health
+        self.monitor
             .routed(sending, session.stats().1.rendered_frames, Instant::now());
         Ok(())
     }
@@ -489,7 +550,7 @@ impl Backend for NativeBackend {
         self.retained_io_contexts
     }
     fn close(&mut self, session: TestSession) -> Result<(), String> {
-        self.stream_health.reset();
+        self.monitor.closed();
         match session.close() {
             Ok(()) => Ok(()),
             Err(error) => {

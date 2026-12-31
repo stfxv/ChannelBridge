@@ -6,6 +6,7 @@ use crate::devices;
 use crate::io::Direction;
 use crate::io::Handler;
 use crate::io::Registration;
+use channelbridge_audio::Channel;
 use channelbridge_hal_abi as hal_abi;
 use channelbridge_hal_abi::AudioBufferList;
 use channelbridge_hal_abi::AudioTimestamp;
@@ -83,14 +84,13 @@ impl Observer {
         let mut nonzero = [0; 2];
         let mut peak = [0_f32; 2];
         let mut invalid = 0;
-        for frame in 0..input.frames() {
-            for channel in 0..2 {
-                match input.sample(frame, channel) {
-                    Some(value) if value.is_finite() => {
-                        nonzero[channel] += u64::from(value != 0.0);
-                        peak[channel] = peak[channel].max(value.abs());
-                    }
-                    _ => invalid += 1,
+        for channel in 0..2 {
+            for value in input.channel(channel).into_iter().flat_map(Channel::iter) {
+                if value.is_finite() {
+                    nonzero[channel] += u64::from(value != 0.0);
+                    peak[channel] = peak[channel].max(value.abs());
+                } else {
+                    invalid += 1;
                 }
             }
         }

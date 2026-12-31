@@ -1,6 +1,7 @@
 //! HAL buffer validation. Construct borrows only for the current callback.
-pub(crate) const MAX_CALLBACK_FRAMES: u32 = 4096;
+pub(crate) const MAX_CALLBACK_FRAMES: u32 = channelbridge_audio::MAX_BLOCK as u32;
 use crate::devices::Error;
+use channelbridge_audio::Channel;
 use channelbridge_hal_abi as hal_abi;
 use channelbridge_hal_abi::AudioBuffer;
 use channelbridge_hal_abi::AudioBufferList;
@@ -79,16 +80,12 @@ impl CaptureLayout {
     }
 }
 
-#[derive(Clone, Copy)]
-struct FloatBuffer<'buffer> {
-    channels: usize,
-    samples: &'buffer [f32],
-}
+/// Checked descriptors. They are read again for each channel that is used, because a list can
+/// have hundreds, and a callback uses two.
 pub struct InputBuffers<'buffer> {
-    buffers: [Option<FloatBuffer<'buffer>>; 512],
-    channel_index: &'buffer [(usize, usize); 512],
+    list: *const AudioBufferList,
+    layout: &'buffer CaptureLayout,
     frames: usize,
-    channels: usize,
 }
 
 /// Read the count first; a zero-buffer C list may contain only its header and
@@ -133,10 +130,9 @@ impl<'buffer> InputBuffers<'buffer> {
             return Err(Error::MalformedProperty);
         }
         let mut result = Self {
-            buffers: [None; 512],
-            channel_index: &layout.channel_index,
+            list: pointer,
+            layout,
             frames: 0,
-            channels: layout.total,
         };
         for index in 0..count {
             // SAFETY: buffer_count bounded index; the caller guarantees that many
@@ -155,17 +151,11 @@ impl<'buffer> InputBuffers<'buffer> {
             if index == 0 {
                 result.frames = frames;
             }
-            let samples = if frames == 0 {
-                &[][..]
-            } else {
-                if buffer.data.is_null() || (buffer.data as usize) % align_of::<f32>() != 0 {
-                    return Err(Error::MalformedProperty);
-                }
-                // SAFETY: validated float layout/count; caller guarantees live
-                // immutable payload storage throughout the callback lifetime.
-                unsafe { std::slice::from_raw_parts(buffer.data.cast::<f32>(), frames * channels) }
-            };
-            result.buffers[index] = Some(FloatBuffer { channels, samples });
+            if frames != 0
+                && (buffer.data.is_null() || (buffer.data as usize) % align_of::<f32>() != 0)
+            {
+                return Err(Error::MalformedProperty);
+            }
         }
         Ok(result)
     }
@@ -175,19 +165,26 @@ impl<'buffer> InputBuffers<'buffer> {
     }
     #[must_use]
     pub fn channels(&self) -> usize {
-        self.channels
+        self.layout.total
     }
+    /// Returns `None` for a channel that the layout lacks.
     #[must_use]
-    pub fn sample(&self, frame: usize, channel: usize) -> Option<f32> {
-        if frame >= self.frames || channel >= self.channels {
+    pub fn channel(&self, channel: usize) -> Option<Channel<'buffer>> {
+        if channel >= self.layout.total {
             return None;
         }
-        let (buffer_index, offset) = self.channel_index[channel];
-        let buffer = self.buffers[buffer_index]?;
-        buffer
-            .samples
-            .get(frame * buffer.channels + offset)
-            .copied()
+        let (index, offset) = self.layout.channel_index[channel];
+        let stride = self.layout.channels[index];
+        if self.frames == 0 {
+            return Channel::new(&[], stride);
+        }
+        // SAFETY: from_raw checked this many descriptors, and its caller keeps them readable.
+        let buffer = unsafe { descriptor(self.list, index) };
+        // SAFETY: from_raw checked the pointer and the size of the payload against the layout,
+        // and its caller keeps the payload alive and unchanged for 'buffer.
+        let samples =
+            unsafe { std::slice::from_raw_parts(buffer.data.cast::<f32>(), self.frames * stride) };
+        Channel::new(&samples[offset..], stride)
     }
 }
 
@@ -300,9 +297,11 @@ mod tests {
             .expect("fixture descriptors match the layout and cover both live two-frame buffers");
         assert_eq!(input.frames(), 2);
         assert_eq!(input.channels(), 3);
-        assert_eq!(input.sample(1, 0), Some(3.0));
-        assert_eq!(input.sample(1, 2), Some(6.0));
-        assert_eq!(input.sample(1, 3), None);
+        let samples = |channel| Some(input.channel(channel)?.iter().collect::<Vec<_>>());
+        assert_eq!(samples(0), Some(vec![1.0, 3.0]));
+        assert_eq!(samples(1), Some(vec![2.0, 4.0]));
+        assert_eq!(samples(2), Some(vec![5.0, 6.0]));
+        assert_eq!(samples(3), None);
         list.buffers[1].byte_size = 4;
         // SAFETY: readable descriptors; inconsistent frame counts reject early.
         assert!(

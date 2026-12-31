@@ -211,29 +211,40 @@ theorem queue_step_preserves_ownership {capacity : Nat} {before after : QueueCur
   obtain ⟨released, copied, published, written⟩ := valid
   cases step <;> simp [QueueCursors.valid] <;> omega
 
--- timeline_ring.rs: a matching key is required even when frame positions alias.
-structure Publication where
-  generation : Nat
-  frame : Nat
-  pcm : BitVec 64
+-- timeline_ring.rs: the tag of a slot holds the generation above the bits for the lap. `laps` is the
+-- number of laps that these bits can count.
+def slotTag (laps capacity generation frame : Nat) : Nat := generation * laps + frame / capacity
 
-def readSlot (before after generation frame : Nat) (stored : Publication) : Option (BitVec 64) :=
-  if before % 2 = 0 ∧ before = after ∧ generation ≠ 0 ∧
-      stored.generation = generation ∧ stored.frame = frame then some stored.pcm
-  else none
+theorem tag_and_slot_name_one_frame (laps capacity generation other frame later : Nat)
+    (lapFits : frame / capacity < laps) (laterLapFits : later / capacity < laps)
+    (sameSlot : frame % capacity = later % capacity)
+    (sameTag : slotTag laps capacity generation frame = slotTag laps capacity other later) :
+    generation = other ∧ frame = later := by
+  unfold slotTag at sameTag
+  have positive : 0 < laps := Nat.zero_lt_of_lt lapFits
+  have sameGeneration := congrArg (· / laps) sameTag
+  have sameLap := congrArg (· % laps) sameTag
+  simp only [Nat.mul_comm _ laps, Nat.mul_add_div positive, Nat.mul_add_mod,
+    Nat.div_eq_of_lt lapFits, Nat.div_eq_of_lt laterLapFits, Nat.mod_eq_of_lt lapFits,
+    Nat.mod_eq_of_lt laterLapFits, Nat.add_zero] at sameGeneration sameLap
+  refine ⟨sameGeneration, ?_⟩
+  rw [← Nat.div_add_mod frame capacity, ← Nat.div_add_mod later capacity, sameLap, sameSlot]
 
-theorem timeline_read_identity (stored : Publication) (before after generation frame : Nat)
-    (bits : BitVec 64) (read : readSlot before after generation frame stored = some bits) :
-    before % 2 = 0 ∧ before = after ∧ generation ≠ 0 ∧ stored.generation = generation ∧
-    stored.frame = frame ∧ bits = stored.pcm := by
-  unfold readSlot at read
-  split at read
-  · rename_i accepted
-    exact ⟨accepted.1, accepted.2.1, accepted.2.2.1, accepted.2.2.2.1,
-      accepted.2.2.2.2, (Option.some.inj read).symm⟩
-  · contradiction
+-- A writer clears the tag while the samples change.
+theorem cleared_tag_matches_no_frame (laps capacity generation frame : Nat) (valid : 0 < generation)
+    (someLap : 0 < laps) : slotTag laps capacity generation frame ≠ 0 :=
+  Nat.ne_of_gt (Nat.add_pos_left (Nat.mul_pos valid someLap) _)
 
--- In the Acquire/Release model, a field sees at least the committed version
+-- A reader looks at the tag before and after it copies the samples. Its acquire loads make the
+-- samples not older than the first tag, and the second tag not older than the clearing that came
+-- before the samples. Later writes to a slot have later frames or generations.
+theorem unchanged_tag_pins_the_samples (tag : Nat → Nat) (before sample after : Nat)
+    (ordered : ∀ early late, early ≤ late → tag early ≤ tag late)
+    (first : before ≤ sample) (last : sample ≤ after)
+    (unchanged : tag before = tag after) : tag sample = tag before :=
+  Nat.le_antisymm (unchanged ▸ ordered sample after last) (ordered before sample first)
+
+-- meters.rs: in the Acquire/Release model, a field sees at least the committed version
 -- from the first read. Its release also exposes its writer's preceding odd
 -- sequence to the second read. An unchanged even sequence pins that field.
 theorem stable_sequence_pins_each_field (before after fieldVersion : Nat)
@@ -260,17 +271,15 @@ theorem phase_advance_stays_in_window (fraction step units radius : Nat)
   exact ⟨Nat.lt_succ_iff.mp ((Nat.div_lt_iff_lt_mul positive).2 nextRadius),
     Nat.mod_lt _ positive⟩
 
--- output_processor.rs: prepared history accommodates the startup
--- threshold and the full capture packet that can overshoot it.
-theorem startup_reserve_fits_history (fifo requested publication consumption maximum radius
+-- output_processor.rs: prepared history accommodates the startup threshold and the full capture
+-- packet that can overshoot it. `least` is `RESERVE_FRAMES`.
+theorem startup_reserve_fits_history (fifo requested publication consumption maximum radius least
     history : Nat) (requestedBound : requested ≤ fifo)
     (consumptionBound : consumption ≤ maximum)
-    (allocation : 2 * radius + (2 * fifo + maximum) + 2 ≤ history) :
-    max requested (min publication fifo + (consumption + radius + 1)) + fifo ≤
+    (allocation : 2 * radius + (2 * fifo + maximum + least) + 2 ≤ history) :
+    max requested (min publication fifo + consumption + max least (radius + 1)) + fifo ≤
       history - radius := by
-  have := Nat.min_le_right publication fifo
-  rw [Nat.max_def]
-  split <;> omega
+  omega
 
 -- device_clock.rs: integer host/sample conversion with no cumulative polling error.
 def latestFrame (elapsed frequency rate period : Nat) : Nat :=

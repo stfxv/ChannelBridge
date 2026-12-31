@@ -18,16 +18,14 @@ cp Cargo.toml Cargo.lock rust-toolchain.toml LICENSE THIRD_PARTY_RUST.md \
     RUST_HAL_TEST.md RUST_MIGRATION.md RUST_STYLE.md "$stage/"
 cp RUST_DISTRIBUTION.md "$stage/README.md"
 ditto --norsrc --noextattr --noacl crates "$stage/crates"
-cp scripts/*rust* "$stage/scripts/"
-cp scripts/build.sh scripts/test.sh "$stage/scripts/"
+cp scripts/* "$stage/scripts/"
 mkdir -p "$stage/tools/rust-style"
 cp tools/rust-style/Cargo.toml tools/rust-style/Cargo.lock \
     tools/rust-style/README.md "$stage/tools/rust-style/"
 ditto --norsrc --noextattr --noacl tools/rust-style/src "$stage/tools/rust-style/src"
 ditto --norsrc --noextattr --noacl tools/rust-style/tests "$stage/tools/rust-style/tests"
 mkdir -p "$stage/verification"
-cp verification/Audio.lean verification/Control.lean verification/Table.lean \
-    verification/lifecycle.tsv verification/README.md verification/lean-toolchain "$stage/verification/"
+cp verification/* "$stage/verification/"
 cp packaging/Rust-*.plist "$stage/packaging/"
 cp packaging/assets/AppIcon.png "$stage/packaging/assets/"
 (cd "$stage"; cargo vendor --locked --respect-source-config --sync "$CHANNELBRIDGE_ROOT/tools/rust-style/Cargo.toml" --manifest-path "$CHANNELBRIDGE_ROOT/Cargo.toml" rust-vendor > .cargo/config.toml)

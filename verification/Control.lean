@@ -296,39 +296,115 @@ structure Request where
   action : Nat
   rate : Nat
 
+-- `starts` counts the StartIO calls less the StopIO calls.
 structure RateState where
   rate : Nat
   generation : Nat
+  starts : Nat
   pending : Option Request
 
-def settleRate (state : RateState) (action started : Nat) (perform : Bool) : RateState :=
+def settleRate (state : RateState) (action : Nat) (perform : Bool) : RateState :=
   match state.pending with
   | some request =>
     if request.action = action then
-      if perform && started == 0 then ⟨request.rate, state.generation + 1, none⟩
+      if perform then ⟨request.rate, state.generation + 1, 0, none⟩
       else { state with pending := none }
     else state
   | none => state
 
 theorem stale_rate_reply_preserves_request (state : RateState) (request : Request)
-    (action started : Nat) (perform : Bool) (pending : state.pending = some request)
-    (stale : request.action ≠ action) : settleRate state action started perform = state := by
+    (action : Nat) (perform : Bool) (pending : state.pending = some request)
+    (stale : request.action ≠ action) : settleRate state action perform = state := by
   simp [settleRate, pending, stale]
 
-theorem active_clients_prevent_rate_change (state : RateState) (action started : Nat)
-    (active : started ≠ 0) :
-    (settleRate state action started true).rate = state.rate ∧
-    (settleRate state action started true).generation = state.generation := by
-  unfold settleRate
-  split
-  · split <;> simp [active]
-  · simp
-
-theorem matching_quiescent_request_changes_rate_once (state : RateState) (request : Request)
+-- Whatever the driver counted before, a change that the host performs goes through, and it leaves
+-- a stopped device behind.
+theorem matching_request_changes_rate_once (state : RateState) (request : Request)
     (pending : state.pending = some request) :
-    let settled := settleRate state request.action 0 true
+    let settled := settleRate state request.action true
     settled.rate = request.rate ∧ settled.generation = state.generation + 1 ∧
-    settleRate settled request.action 0 true = settled := by
+    settled.starts = 0 ∧ settleRate settled request.action true = settled := by
   simp [settleRate, pending]
+
+-- The host runs `clients` clients. It announces each start and stop, or (`edges`) only the start
+-- of the first client and the stop of the last one, as the log of macOS 27.3 shows.
+structure Host where
+  clients : Nat
+  starts : Nat
+
+def Host.step (edges : Bool) (host : Host) (start : Bool) : Host :=
+  if start then
+    ⟨host.clients + 1, if edges && host.clients != 0 then host.starts else host.starts + 1⟩
+  else if host.clients = 0 then host
+  else ⟨host.clients - 1, if edges && host.clients != 1 then host.starts else host.starts - 1⟩
+
+def Host.counted (edges : Bool) (host : Host) : Prop :=
+  host.starts = if edges then min host.clients 1 else host.clients
+
+theorem host_step_stays_counted (edges : Bool) (host : Host) (start : Bool)
+    (counted : host.counted edges) : (host.step edges start).counted edges := by
+  obtain ⟨clients, starts⟩ := host
+  cases edges <;> cases start <;> simp [Host.step, Host.counted] at counted ⊢ <;>
+    (repeat' split) <;> simp_all <;> omega
+
+theorem device_runs_exactly_while_a_client_runs (edges : Bool) (calls : List Bool) :
+    let host := calls.foldl (Host.step edges) ⟨0, 0⟩
+    host.starts = 0 ↔ host.clients = 0 := by
+  have counted : ∀ (calls : List Bool) (host : Host), host.counted edges →
+      (calls.foldl (Host.step edges) host).counted edges := by
+    intro calls
+    induction calls with
+    | nil => exact fun _ counted => counted
+    | cons call _ step =>
+      exact fun host counted => step _ (host_step_stays_counted edges host call counted)
+  have last := counted calls ⟨0, 0⟩ (by cases edges <;> simp [Host.counted])
+  revert last
+  cases edges <;> simp [Host.counted] <;> omega
+
+-- The driver used to look for the client that a stop names among those that had started. The host
+-- announces client 1, which starts first, and client 2, which stops last. Client 1 then stays
+-- forever, and it blocked every later rate change.
+theorem a_list_of_started_clients_never_empties :
+    ([1].erase 2 : List Nat) = [1] := by decide
+
+-- session_monitor.rs: a turn reads a few properties, and compares all devices only if these differ
+-- from the last ones that a full comparison accepted.
+inductive Comparison
+  | intact | changed | unreadable
+  deriving DecidableEq
+
+structure Look (Value : Type) where
+  confirmed : Option Value
+  compared : Bool
+  ends : Bool
+
+def look [DecidableEq Value] (confirmed read : Option Value) (full : Comparison) : Look Value :=
+  if read.isSome && read == confirmed then ⟨confirmed, false, false⟩
+  else ⟨if full = .intact then read else if read.isNone then none else confirmed, true,
+    full = .changed⟩
+
+/-- A changed or unreadable property leads to the full comparison in the same turn. -/
+theorem a_difference_is_compared_at_once [DecidableEq Value] (confirmed read : Option Value)
+    (full : Comparison) (different : read = none ∨ read ≠ confirmed) :
+    (look confirmed read full).compared = true ∧
+    (look confirmed read full).ends = decide (full = .changed) := by
+  unfold look
+  rcases different with rfl | different
+  · simp
+  · simp [different]
+
+/-- Only values that a full comparison found intact are taken for granted later. -/
+theorem only_intact_values_are_confirmed [DecidableEq Value] (confirmed read : Option Value)
+    (full : Comparison) (value : Value)
+    (kept : (look confirmed read full).confirmed = some value) :
+    confirmed = some value ∨ (read = some value ∧ full = .intact) := by
+  unfold look at kept
+  split at kept
+  · exact .inl kept
+  · split at kept
+    · exact .inr ⟨kept, by assumption⟩
+    · split at kept
+      · contradiction
+      · exact .inl kept
 
 end ChannelBridge.Control

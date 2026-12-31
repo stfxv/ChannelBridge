@@ -20,5 +20,8 @@ objc2-av-foundation = { version = "=0.3.2", default-features = false, features =
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSBundle", "NSString"] }
 block2 = "=0.6.2"
 
+[dev-dependencies]
+channelbridge-driver = { path = "../driver" }
+
 [lints]
 workspace = true

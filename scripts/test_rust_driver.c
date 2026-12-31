@@ -79,6 +79,62 @@ static void check_clock(void) {
     printf("Clock contract: period=%u rate=%.0f advance=%.0f stable seed and host mapping passed\n",
            period,rate,sample-first_sample);
 }
+static OSStatus set_clock(CFTypeRef value, UInt32 size) {
+    AudioObjectPropertyAddress a=address('cbck');
+    return (*driver)->SetPropertyData(driver,Device,0,&a,0,NULL,size,&value);
+}
+static OSStatus steer(UInt32 version, SInt32 ppb, CFIndex length) {
+    UInt32 words[3]={version,(UInt32)ppb,0};
+    CFDataRef data=CFDataCreate(NULL,(const UInt8 *)words,length); assert(data);
+    OSStatus status=set_clock(data,sizeof(data)); CFRelease(data); return status;
+}
+static SInt32 clock_offset(void) {
+    AudioObjectPropertyAddress a=address('cbck'); CFDataRef data=NULL; UInt32 size=0, words[2];
+    assert((*driver)->GetPropertyData(driver,Device,0,&a,0,NULL,sizeof(data),&size,&data)==0 && size==sizeof(data));
+    assert(CFGetTypeID(data)==CFDataGetTypeID() && CFDataGetLength(data)==sizeof(words));
+    memcpy(words,CFDataGetBytePtr(data),sizeof(words)); CFRelease(data);
+    assert(words[0]==1); return (SInt32)words[1];
+}
+// Reads the last zero timestamp until it is another one than *ticks.
+static void next_period(double *sample, UInt64 *ticks, UInt64 *seed) {
+    UInt64 before=*ticks;
+    for(int i=0;i<5000 && *ticks==before;i++) {
+        usleep(200);
+        assert((*driver)->GetZeroTimeStamp(driver,Device,1,sample,ticks,seed)==0);
+    }
+    assert(*ticks>before);
+}
+static void check_steering(void) {
+    AudioObjectPropertyAddress a=address('cbck'); Boolean settable=false;
+    assert((*driver)->HasProperty(driver,Device,0,&a));
+    assert((*driver)->IsPropertySettable(driver,Device,0,&a,&settable)==0 && settable);
+    UInt32 period=get_u32(Device,kAudioDevicePropertyZeroTimeStampPeriod);
+    double rate=get_rate(), sample, next_sample;
+    UInt64 ticks, seed, next_ticks, next_seed;
+    mach_timebase_info_data_t base;
+    assert(mach_timebase_info(&base)==KERN_SUCCESS);
+    long double frequency=1000000000.0L*base.denom/base.numer;
+    assert(clock_offset()==0);
+    SInt32 offsets[]={2000000,-2000000,1234567,0};
+    for(unsigned i=0;i<sizeof(offsets)/sizeof(offsets[0]);i++) {
+        assert((*driver)->GetZeroTimeStamp(driver,Device,1,&sample,&ticks,&seed)==0);
+        assert(steer(1,offsets[i],8)==0 && clock_offset()==offsets[i]);
+        // The next boundary still has the old speed. The one after it has the new speed.
+        next_period(&sample,&ticks,&seed);
+        next_period(&sample,&ticks,&seed);
+        next_sample=sample; next_ticks=ticks; next_seed=seed;
+        next_period(&next_sample,&next_ticks,&next_seed);
+        assert(next_seed==seed && fmod(next_sample,period)==0);
+        long double mapped=(next_sample-sample)*frequency/(rate*(1.0L+offsets[i]*1e-9L));
+        assert(fabsl((long double)(next_ticks-ticks)-mapped)<1.001L);
+    }
+    assert(steer(1,777,8)==0);
+    assert(steer(1,2000001,8)!=0 && steer(1,-2000001,8)!=0 && steer(1,INT32_MIN,8)!=0);
+    assert(steer(2,5,8)!=0 && steer(1,5,4)!=0 && steer(1,5,12)!=0);
+    assert(set_clock(NULL,sizeof(CFTypeRef))!=0 && set_clock(CFSTR("1"),sizeof(CFTypeRef))!=0);
+    assert(steer(1,777,8)==0 && set_clock(NULL,0)!=0 && clock_offset()==777);
+    printf("Steered clock: rate=%.0f, four speeds with one seed, invalid requests rejected\n",rate);
+}
 static void transfer(UInt32 operation, double time, UInt32 frames, float *audio) {
     AudioServerPlugInIOCycleInfo cycle={0};
     cycle.mInputTime.mSampleTime=time; cycle.mInputTime.mFlags=kAudioTimeStampSampleTimeValid;
@@ -95,22 +151,37 @@ static void *perform_concurrently(void *opaque) {
     call->change->results[call->index]=(*driver)->PerformDeviceConfigurationChange(driver,Device,call->change->action,NULL);
     return NULL;
 }
-static void rate_change(double rate) {
+static void change_stopped_rate(double rate) {
     AudioObjectPropertyAddress a=address(kAudioDevicePropertyNominalSampleRate);
     double before=get_rate();
     assert((*driver)->SetPropertyData(driver,Device,0,&a,0,NULL,sizeof(rate),&rate)==0);
     UInt64 action=wait_action();
     assert(get_rate()==before); // Requested is not yet committed.
-    assert((*driver)->PerformDeviceConfigurationChange(driver,Device,action,NULL)!=0); // Still running.
-    assert((*driver)->StopIO(driver,Device,1)==0);
-    assert((*driver)->StopIO(driver,Device,2)==0);
-    // A rejected Perform consumes the request. The host need not call Abort;
-    // a new asynchronous request must be accepted after stopping I/O.
-    assert((*driver)->PerformDeviceConfigurationChange(driver,Device,action,NULL)!=0);
-    assert((*driver)->SetPropertyData(driver,Device,0,&a,0,NULL,sizeof(rate),&rate)==0);
-    action=wait_action();
     assert((*driver)->PerformDeviceConfigurationChange(driver,Device,action,NULL)==0);
-    assert(get_rate()==rate);
+    assert((*driver)->PerformDeviceConfigurationChange(driver,Device,action,NULL)!=0); // Done once.
+    assert(get_rate()==rate && get_u32(Device,kAudioDevicePropertyDeviceIsRunning)==0);
+}
+// According to its log, macOS 27.3 does not announce a client that joins a running one. The last
+// stop can then name a client that never started.
+static void check_joined_clients(void) {
+    assert((*driver)->StartIO(driver,Device,1)==0);
+    assert((*driver)->StopIO(driver,Device,2)==0);
+    assert(get_u32(Device,kAudioDevicePropertyDeviceIsRunning)==0);
+    change_stopped_rate(96000);
+    // The host stops all clients before it performs a change, so a start without a stop must not
+    // block this change or any later one.
+    assert((*driver)->StartIO(driver,Device,1)==0);
+    assert((*driver)->StartIO(driver,Device,2)==0);
+    assert((*driver)->StopIO(driver,Device,2)==0);
+    change_stopped_rate(48000);
+    puts("Joined clients: the rate changes after a stop by another client than the first");
+}
+static void rate_change(double rate) {
+    AudioObjectPropertyAddress a;
+    assert((*driver)->StopIO(driver,Device,1)==0);
+    assert(get_u32(Device,kAudioDevicePropertyDeviceIsRunning)==1);
+    assert((*driver)->StopIO(driver,Device,2)==0);
+    change_stopped_rate(rate);
     assert((*driver)->StartIO(driver,Device,1)==0);
     assert((*driver)->StartIO(driver,Device,2)==0);
     for (AudioObjectID stream=Input;stream<=Output;stream++) {
@@ -198,15 +269,17 @@ int main(int argc, char **argv) {
 
     assert(get_u32(Device,kAudioDevicePropertyZeroTimeStampPeriod)>=10923);
     a=address(kAudioObjectPropertyCustomPropertyInfoList);
-    AudioServerPlugInCustomPropertyInfo custom[2]={{0}};
+    AudioServerPlugInCustomPropertyInfo custom[3]={{0}};
     assert((*driver)->GetPropertyDataSize(driver,Device,0,&a,0,NULL,&bytes)==0 && bytes==sizeof(custom));
     assert((*driver)->GetPropertyData(driver,Device,0,&a,0,NULL,sizeof(custom),&bytes,&custom)==0);
     assert(custom[0].mSelector=='cbst' && custom[0].mPropertyDataType==kAudioServerPlugInCustomPropertyDataTypeCFPropertyList && custom[0].mQualifierDataType==0);
     assert(custom[1].mSelector=='cbid' && custom[1].mPropertyDataType==kAudioServerPlugInCustomPropertyDataTypeCFString && custom[1].mQualifierDataType==0);
+    assert(custom[2].mSelector=='cbck' && custom[2].mPropertyDataType==kAudioServerPlugInCustomPropertyDataTypeCFPropertyList && custom[2].mQualifierDataType==0);
+    assert(steer(1,5,8)!=0 && clock_offset()==0); // A stopped clock has no speed.
     a=address('cbid'); CFStringRef identity=NULL;
     assert((*driver)->GetPropertyDataSize(driver,Device,0,&a,0,NULL,&bytes)==0 && bytes==sizeof(identity));
     assert((*driver)->GetPropertyData(driver,Device,0,&a,0,NULL,sizeof(identity),&bytes,&identity)==0);
-    assert(CFEqual(identity,CFSTR("0.6.2"))); CFRelease(identity);
+    assert(CFEqual(identity,CFSTR("0.7.0"))); CFRelease(identity);
     a=address(custom[0].mSelector); UInt64 diagnostics[6]={0}; CFDataRef data=NULL;
     assert((*driver)->GetPropertyData(driver,Device,0,&a,0,NULL,sizeof(data),&bytes,&data)==0 && bytes==sizeof(data));
     assert(CFGetTypeID(data)==CFDataGetTypeID() && CFDataGetLength(data)==48);
@@ -224,12 +297,13 @@ int main(int argc, char **argv) {
     AudioServerPlugInClientInfo client={1,1234,true,NULL};
     assert((*driver)->AddDeviceClient(driver,Device,&client)==0);
     client.mClientID=2; assert((*driver)->AddDeviceClient(driver,Device,&client)==0);
-    assert((*driver)->StartIO(driver,Device,1)==0);
-    assert((*driver)->StartIO(driver,Device,2)==0);
-    assert((*driver)->StartIO(driver,Device,2)!=0);
+    check_joined_clients();
     UInt64 seed, ticks; double sample;
+    assert((*driver)->StartIO(driver,Device,1)==0);
     assert((*driver)->GetZeroTimeStamp(driver,Device,1,&sample,&ticks,&seed)==0);
     UInt64 original_seed=seed;
+    assert((*driver)->StartIO(driver,Device,2)==0);
+    assert((*driver)->GetZeroTimeStamp(driver,Device,1,&sample,&ticks,&seed)==0 && seed==original_seed);
 
     float sent[512], received[512];
     for(int i=0;i<512;i++) sent[i]=(i%2)?-.5f:.25f;
@@ -284,6 +358,8 @@ int main(int argc, char **argv) {
     for(unsigned i=0;i<sizeof(rates)/sizeof(rates[0]);i++) {
         rate_change(rates[i]);
         if(i==0) check_clock();
+        if(rates[i]==768000) check_steering();
+        else assert(clock_offset()==0); // A restart gives up the speed.
     }
     assert((*driver)->GetZeroTimeStamp(driver,Device,1,&sample,&ticks,&seed)==0 && seed!=original_seed);
     transfer(kAudioServerPlugInIOOperationReadInput,128,256,received);

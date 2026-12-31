@@ -1,18 +1,36 @@
 //! Own bandlimited interpolation, prepared before I/O starts.
 //! Windowed sinc construction: Julius O. Smith, Physical Audio Signal Processing,
 //! https://dsprelated.com/freebooks/pasp/Windowed_Sinc_Interpolation.html
-//! The table is shared across fractional phases; callback work uses only table
-//! interpolation and finite sums, with no allocation or trigonometric calls.
+//! Kaiser window length and shape: Oppenheim and Schafer, Discrete-Time Signal Processing.
+//! Each table row holds one phase's weights side by side, so a callback only reads memory in
+//! order. Callback work has no allocation and no trigonometric calls.
 use crate::StereoFrame;
-use crate::frame;
 
-const HALF_WIDTH: usize = 96;
-const DENSITY: usize = 512;
-const BETA: f64 = 12.0;
+/// Input frames on each side of the output position while the step is at most one. The Kaiser
+/// formula asks for 77 weights to fall by 100 dB between 5/12 and 1/2 of the input rate.
+const HALF_WIDTH: usize = 40;
+const PHASES: usize = 512;
+/// The shape of the window. The same formula gives 0.1102 (100 - 8.7) for 100 dB.
+const BETA: f64 = 10.06;
+/// The middle of that transition, as a share of half the input rate.
+const CUTOFF: f64 = 11.0 / 12.0;
+/// Weights that one pass of the inner loop applies. A row is a whole number of passes.
+const LANES: usize = 8;
+/// From 768 kHz to 8 kHz, the limits of the supported rates, a step is 96.
+const LARGEST_STEP: f64 = 128.0;
+
+/// The weights of one input frame at one phase, and their change up to the next phase.
+#[derive(Clone, Copy, Default)]
+struct Weight {
+    value: f32,
+    slope: f32,
+}
 
 pub struct SincKernel {
-    table: Box<[f64]>,
-    scale: f64,
+    /// `phases` rows of `taps` weights.
+    rows: Box<[Weight]>,
+    phases: usize,
+    taps: usize,
     radius: usize,
     maximum_step: f64,
 }
@@ -24,36 +42,39 @@ impl SincKernel {
     /// or a failed reservation of the coefficient table.
     #[must_use]
     pub fn new(maximum_step: f64) -> Option<Self> {
-        if !maximum_step.is_finite() || !(1.0 / 128.0..=128.0).contains(&maximum_step) {
+        if !maximum_step.is_finite() || !(1.0 / LARGEST_STEP..=LARGEST_STEP).contains(&maximum_step)
+        {
             return None;
         }
-        let scale = 1.0 / maximum_step.max(1.0);
-        let radius = (HALF_WIDTH as f64 / scale).ceil() as usize;
-        let length = HALF_WIDTH * DENSITY + 2;
-        let mut table = Vec::new();
-        table.try_reserve_exact(length).ok()?;
-        let normalizer = bessel_i0(BETA);
-        for index in 0..length {
-            let x = index as f64 / DENSITY as f64;
-            let coefficient = if x > HALF_WIDTH as f64 {
-                0.0
-            } else {
-                let window =
-                    bessel_i0(BETA * (1.0 - (x / HALF_WIDTH as f64).powi(2)).max(0.0).sqrt())
-                        / normalizer;
-                let argument = std::f64::consts::PI * 0.9 * x;
-                let sinc = if argument == 0.0 {
-                    1.0
-                } else {
-                    argument.sin() / argument
-                };
-                0.9 * sinc * window
-            };
-            table.push(coefficient);
+        // A larger step stretches the filter over more input frames. Its phases may then be
+        // further apart, which keeps the table size about the same for every step.
+        let stretch = maximum_step.max(1.0);
+        let radius = ((HALF_WIDTH as f64 * stretch).ceil() as usize).next_multiple_of(LANES / 2);
+        let taps = 2 * radius;
+        let phases = (PHASES as f64 / stretch).ceil() as usize;
+        let row = |phase: usize| {
+            let fraction = phase as f64 / phases as f64;
+            let weights = (0..taps).map(move |index| {
+                // The first weight belongs to the frame `radius - 1` before the cursor.
+                let distance = index as f64 + 1.0 - radius as f64 - fraction;
+                windowed_sinc(distance / stretch)
+            });
+            let total: f64 = weights.clone().sum();
+            // Every phase then has unity gain at DC.
+            weights.map(move |weight| (weight / total) as f32)
+        };
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(phases * taps).ok()?;
+        for phase in 0..phases {
+            rows.extend(row(phase).zip(row(phase + 1)).map(|(value, next)| Weight {
+                value,
+                slope: next - value,
+            }));
         }
         Some(Self {
-            table: table.into_boxed_slice(),
-            scale,
+            rows: rows.into_boxed_slice(),
+            phases,
+            taps,
             radius,
             maximum_step,
         })
@@ -64,42 +85,41 @@ impl SincKernel {
         self.radius
     }
 
+    /// `window` starts `radius - 1` frames before the cursor. All phases have unity DC gain;
+    /// left and right use exactly the same weights and position.
     #[must_use]
-    fn weight(&self, distance: f64) -> f64 {
-        let position = distance.abs() * self.scale * DENSITY as f64;
-        if position > (HALF_WIDTH * DENSITY) as f64 {
-            return 0.0;
+    fn interpolate(&self, fraction: f64, window: &[StereoFrame]) -> StereoFrame {
+        let position = fraction * self.phases as f64;
+        let phase = (position as usize).min(self.phases - 1);
+        let between = (position - phase as f64) as f32;
+        let row = &self.rows[phase * self.taps..][..self.taps];
+        let mut left = [0.0_f32; LANES];
+        let mut right = [0.0_f32; LANES];
+        let passes = row.chunks_exact(LANES).zip(window.chunks_exact(LANES));
+        for (weights, frames) in passes {
+            for lane in 0..LANES {
+                let weight = weights[lane].slope.mul_add(between, weights[lane].value);
+                left[lane] = weight.mul_add(frames[lane].left, left[lane]);
+                right[lane] = weight.mul_add(frames[lane].right, right[lane]);
+            }
         }
-        let index = position as usize;
-        let fraction = position - index as f64;
-        match (self.table.get(index), self.table.get(index + 1)) {
-            (Some(left), Some(right)) => left + (right - left) * fraction,
-            _ => 0.0,
-        }
+        StereoFrame::new(left.iter().sum(), right.iter().sum())
     }
+}
 
-    /// sample receives an index in the 2*radius+1 input window. All phases have
-    /// unity DC gain; left and right use exactly the same weights and position.
-    #[must_use]
-    fn interpolate(
-        &self,
-        fraction: f64,
-        mut sample: impl FnMut(usize) -> StereoFrame,
-    ) -> StereoFrame {
-        let mut left = 0.0;
-        let mut right = 0.0;
-        let mut total = 0.0;
-        for index in 0..=2 * self.radius {
-            let weight = self.weight(index as f64 - self.radius as f64 - fraction);
-            let frame = sample(index);
-            left += f64::from(frame::finite(frame.left)) * weight;
-            right += f64::from(frame::finite(frame.right)) * weight;
-            total += weight;
-        }
-        if total.abs() < 1e-12 {
-            return StereoFrame::SILENCE;
-        }
-        StereoFrame::new((left / total) as f32, (right / total) as f32)
+/// A sinc with the cutoff frequency `CUTOFF`, faded out by a Kaiser window at `HALF_WIDTH`.
+#[must_use]
+fn windowed_sinc(x: f64) -> f64 {
+    let edge = x / HALF_WIDTH as f64;
+    if edge.abs() >= 1.0 {
+        return 0.0;
+    }
+    let window = bessel_i0(BETA * (1.0 - edge * edge).sqrt());
+    let argument = std::f64::consts::PI * CUTOFF * x;
+    if argument == 0.0 {
+        window
+    } else {
+        window * argument.sin() / argument
     }
 }
 
@@ -108,9 +128,9 @@ fn bessel_i0(x: f64) -> f64 {
     let mut sum = 1.0;
     let mut term = 1.0;
     for index in 1..=64 {
-        term *= x * x / (4.0 * f64::from(index * index));
+        term *= (x / 2.0 / f64::from(index)).powi(2);
         sum += term;
-        if term < sum * 1e-16 {
+        if term < sum * f64::EPSILON {
             break;
         }
     }
@@ -121,8 +141,12 @@ fn bessel_i0(x: f64) -> f64 {
 /// using push; capture never accesses this non-atomic working history.
 pub struct StreamingResampler {
     kernel: SincKernel,
+    /// Twice `capacity` frames, so that the filter window is always one slice. When the end is
+    /// reached, `push` moves the frames still in use to the front.
     history: Box<[StereoFrame]>,
-    mask: usize,
+    capacity: usize,
+    /// The input position of `history[0]`.
+    base: u64,
     oldest: u64,
     written: u64,
     cursor: u64,
@@ -150,14 +174,16 @@ impl StreamingResampler {
             .checked_add(future_capacity)?
             .checked_add(2)?
             .checked_next_power_of_two()?;
+        let length = capacity.checked_mul(2)?;
         let mut history = Vec::new();
-        history.try_reserve_exact(capacity).ok()?;
-        history.resize(capacity, StereoFrame::SILENCE);
+        history.try_reserve_exact(length).ok()?;
+        history.resize(length, StereoFrame::SILENCE);
         let radius = kernel.radius as u64;
         Some(Self {
             kernel,
             history: history.into_boxed_slice(),
-            mask: capacity - 1,
+            capacity,
+            base: 0,
             oldest: 0,
             written: radius,
             cursor: radius,
@@ -167,7 +193,7 @@ impl StreamingResampler {
 
     #[must_use]
     pub(crate) fn pending_capacity(&self) -> usize {
-        self.history.len() - self.kernel.radius
+        self.capacity - self.kernel.radius
     }
 
     #[must_use]
@@ -177,8 +203,7 @@ impl StreamingResampler {
 
     #[must_use]
     pub fn writable_frames(&self) -> usize {
-        self.history
-            .len()
+        self.capacity
             .saturating_sub(self.written.saturating_sub(self.oldest) as usize)
     }
     /// Include this when measuring queued input; moving FIFO data into working
@@ -191,11 +216,12 @@ impl StreamingResampler {
     /// Bounded reset after an input discontinuity. Never reuse old samples or
     /// coefficients from a different route; the immutable kernel remains valid.
     pub fn reset(&mut self) {
-        self.history.fill(StereoFrame::SILENCE);
-        let radius = self.kernel.radius as u64;
+        let radius = self.kernel.radius;
+        self.history[..radius].fill(StereoFrame::SILENCE);
+        self.base = 0;
         self.oldest = 0;
-        self.written = radius;
-        self.cursor = radius;
+        self.written = radius as u64;
+        self.cursor = radius as u64;
         self.fraction = 0.0;
     }
 
@@ -204,20 +230,31 @@ impl StreamingResampler {
     #[must_use]
     pub fn push(&mut self, input: &[StereoFrame]) -> usize {
         let count = input.len().min(self.writable_frames());
-        let mut accepted = 0;
-        let accepted_frames = input.iter().take(count);
-        for frame in accepted_frames {
-            let Some(next) = self.written.checked_add(1) else {
-                break;
-            };
-            let Some(slot) = self.history.get_mut(self.written as usize & self.mask) else {
-                break;
-            };
-            *slot = StereoFrame::new(frame.left, frame.right);
-            self.written = next;
-            accepted += 1;
+        let mut start = (self.written - self.base) as usize;
+        if start + count > self.history.len() {
+            let used = (self.oldest - self.base) as usize..start;
+            start = used.len();
+            self.history.copy_within(used, 0);
+            self.base = self.oldest;
         }
-        accepted
+        let slots = &mut self.history[start..start + count];
+        for (slot, frame) in slots.iter_mut().zip(input) {
+            *slot = StereoFrame::new(frame.left, frame.right);
+        }
+        self.written += count as u64;
+        count
+    }
+
+    /// Hands out the next queued frames unchanged, up to the last one, and returns their number.
+    /// `render` can continue after them without a jump.
+    #[must_use]
+    pub(crate) fn pass(&mut self, output: &mut [StereoFrame]) -> usize {
+        let count = output.len().min(self.queued_input_frames());
+        let start = (self.cursor - self.base) as usize;
+        output[..count].copy_from_slice(&self.history[start..start + count]);
+        self.cursor += count as u64;
+        self.oldest = self.cursor - self.kernel.radius as u64;
+        count
     }
 
     /// Return the produced prefix. A shortage leaves the unwritten suffix alone;
@@ -230,29 +267,17 @@ impl StreamingResampler {
         let radius = self.kernel.radius as u64;
         let mut produced = 0;
         for frame in output {
-            let Some(end) = self.cursor.checked_add(radius) else {
-                break;
-            };
-            if end >= self.written {
+            if self.cursor + radius >= self.written {
                 break;
             }
-            let Some(start) = self.cursor.checked_sub(radius) else {
-                break;
-            };
+            let start = (self.cursor + 1 - radius - self.base) as usize;
+            let window = &self.history[start..start + self.kernel.taps];
+            *frame = self.kernel.interpolate(self.fraction, window);
             let phase = self.fraction + step;
-            let advance = phase.floor() as u64;
-            let Some(next_cursor) = self.cursor.checked_add(advance) else {
-                break;
-            };
-            *frame = self.kernel.interpolate(self.fraction, |index| {
-                self.history
-                    .get(start.wrapping_add(index as u64) as usize & self.mask)
-                    .copied()
-                    .unwrap_or(StereoFrame::SILENCE)
-            });
-            self.cursor = next_cursor;
+            let advance = phase as u64;
+            self.cursor += advance;
             self.fraction = phase - advance as f64;
-            self.oldest = self.cursor.saturating_sub(radius);
+            self.oldest = self.cursor - radius;
             produced += 1;
         }
         produced
@@ -262,6 +287,39 @@ impl StreamingResampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Interpolates a signal given by its value at each distance from the cursor.
+    fn interpolate(
+        kernel: &SincKernel,
+        fraction: f64,
+        signal: impl Fn(f64) -> StereoFrame,
+    ) -> StereoFrame {
+        let window: Vec<_> = (0..kernel.taps)
+            .map(|index| signal(index as f64 + 1.0 - kernel.radius as f64))
+            .collect();
+        kernel.interpolate(fraction, &window)
+    }
+    #[test]
+    fn rendering_continues_where_passing_stopped() {
+        let mut resampler = StreamingResampler::new(1.002, 1_024).expect("valid step and capacity");
+        let tone = |index: usize| {
+            let sample = (index as f32 * 0.05).sin();
+            StereoFrame::new(sample, -sample)
+        };
+        let input: Vec<_> = (0..1_000).map(tone).collect();
+        assert_eq!(resampler.push(&input), input.len());
+        let mut output = vec![StereoFrame::SILENCE; 800];
+        let (passed, rendered) = output.split_at_mut(300);
+        assert_eq!(resampler.pass(passed), 300);
+        assert_eq!(resampler.render(rendered, 1.0), 500);
+        assert_eq!(passed, &input[..300]);
+        for (index, frame) in output.iter().enumerate() {
+            assert!((frame.left - input[index].left).abs() < 0.001, "{index}");
+            assert!((frame.right - input[index].right).abs() < 0.001, "{index}");
+        }
+        // Passing also hands out what the resampler would keep as lookahead.
+        assert_eq!(resampler.pass(&mut output), 200);
+        assert_eq!(output[..200], input[800..]);
+    }
     /// A reproducible dense diagnostic; intentionally excluded from fast tests.
     /// Run in release mode and retain the printed extrema and grid definition.
     #[test]
@@ -280,8 +338,8 @@ mod tests {
                     let frequency =
                         f64::from(frequency_index) / 32.0 * (5.0 / 12.0) / step.max(1.0);
                     let omega = frequency * std::f64::consts::TAU;
-                    let tone = kernel.interpolate(fraction, |index| {
-                        let phase = omega * (index as f64 - kernel.radius as f64);
+                    let tone = interpolate(&kernel, fraction, |distance| {
+                        let phase = omega * distance;
                         StereoFrame::new(phase.cos() as f32, phase.sin() as f32)
                     });
                     let amplitude = f64::from(tone.left).hypot(f64::from(tone.right));
@@ -296,10 +354,8 @@ mod tests {
                     for frequency_index in 0..=32 {
                         let lower = 0.5 / step;
                         let frequency = lower + (0.5 - lower) * f64::from(frequency_index) / 32.0;
-                        let tone = kernel.interpolate(fraction, |index| {
-                            let phase = std::f64::consts::TAU
-                                * frequency
-                                * (index as f64 - kernel.radius as f64);
+                        let tone = interpolate(&kernel, fraction, |distance| {
+                            let phase = std::f64::consts::TAU * frequency * distance;
                             StereoFrame::new(phase.cos() as f32, phase.sin() as f32)
                         });
                         stop_amplitude =
@@ -329,13 +385,14 @@ mod tests {
             let kernel = SincKernel::new(step)
                 .expect("fixture resampling step is finite and within the supported range");
             for fraction in [0.0, 0.125, 0.371, 0.999] {
-                let dc = kernel.interpolate(fraction, |_| StereoFrame::new(0.3, -0.7));
-                assert!((dc.left - 0.3).abs() < 1e-7 && (dc.right + 0.7).abs() < 1e-7);
+                let dc = interpolate(&kernel, fraction, |_| StereoFrame::new(0.3, -0.7));
+                // Below the last bit of 21-bit audio, although the longest filter sums 7,700 products.
+                assert!((dc.left - 0.3).abs() < 4.8e-7 && (dc.right + 0.7).abs() < 4.8e-7);
                 let passband_frequencies = [0.01, 0.1, 0.4, 5.0 / 12.0].map(|f| f / step.max(1.0));
                 for frequency in passband_frequencies {
                     let omega = frequency * std::f64::consts::TAU;
-                    let tone = kernel.interpolate(fraction, |index| {
-                        let phase = omega * (index as f64 - kernel.radius as f64);
+                    let tone = interpolate(&kernel, fraction, |distance| {
+                        let phase = omega * distance;
                         StereoFrame::new(phase.cos() as f32, phase.sin() as f32)
                     });
                     let amplitude = f64::from(tone.left).hypot(f64::from(tone.right));
@@ -361,10 +418,8 @@ mod tests {
                 .filter(|f| *f < 0.5);
             for frequency in stopband_frequencies {
                 for fraction in [0.125, 0.371, 0.999] {
-                    let tone = kernel.interpolate(fraction, |index| {
-                        let phase = std::f64::consts::TAU
-                            * frequency
-                            * (index as f64 - kernel.radius as f64);
+                    let tone = interpolate(&kernel, fraction, |distance| {
+                        let phase = std::f64::consts::TAU * frequency * distance;
                         StereoFrame::new(phase.cos() as f32, phase.sin() as f32)
                     });
                     let amplitude = f64::from(tone.left).hypot(f64::from(tone.right));

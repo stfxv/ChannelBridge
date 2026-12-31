@@ -7,13 +7,14 @@ use channelbridge_core::Command;
 use channelbridge_core::Config;
 use channelbridge_core::Mode;
 use channelbridge_core::controller::Backend;
+use channelbridge_core::view::AudioDiagnostics;
 use channelbridge_core::worker::Worker;
 use objc2::{DefinedClass, MainThreadMarker};
 use objc2_app_kit::{
     NSWorkspace, NSWorkspaceDidWakeNotification, NSWorkspaceScreensDidWakeNotification,
     NSWorkspaceWillSleepNotification,
 };
-use objc2_foundation::{NSDate, NSNotificationName, NSRunLoop};
+use objc2_foundation::{NSDate, NSNotificationName, NSRunLoop, NSSize};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
@@ -338,13 +339,19 @@ fn duplicate_device_selection(main: MainThreadMarker) {
     screen.update(&snapshot);
     assert_eq!(screen.devices.numberOfItems(), 4);
     assert_eq!(screen.status.stringValue().to_string(), "送出中");
-    assert!(
-        !screen
-            .inventory_warning
-            .stringValue()
-            .to_string()
-            .is_empty()
-    );
+    let warning = || screen.warning.stringValue().to_string();
+    assert_eq!(warning(), "入力機器の一覧を確認できません");
+    let diagnostics = AudioDiagnostics {
+        source_beyond_correction: true,
+        ..Default::default()
+    };
+    let without = snapshot.diagnostics.replace(diagnostics);
+    screen.update(&snapshot);
+    assert_eq!(warning(), "入力機器の時計のずれが大きく、音が途切れます");
+    let field = screen.warning.frame().size;
+    let unbounded = NSSize::new(f64::MAX, field.height);
+    assert!(screen.warning.sizeThatFits(unbounded).width <= field.width);
+    snapshot.diagnostics = without;
     for (index, uid, title) in [
         (1, "first-uid", "Same microphone (first-uid)"),
         (2, "second-uid", "Same microphone (second-uid)"),
@@ -391,9 +398,12 @@ pub(super) fn device_save(main: MainThreadMarker) {
     let destination = directory.join("settings.json");
     // A directory at the destination deliberately makes the commit fail.
     std::fs::create_dir_all(&destination).expect("fixture directory");
-    let worker =
-        channelbridge_macos::native_backend::spawn_worker(destination.clone(), Config::default())
-            .expect("fixture worker");
+    let worker = channelbridge_macos::native_backend::spawn_worker(
+        destination.clone(),
+        Config::default(),
+        Default::default(),
+    )
+    .expect("fixture worker");
     let screen = Screen::new(main, None);
     screen.meters.smoke();
     screen.routing.smoke();

@@ -1,4 +1,5 @@
 //! Save dialog on the main thread; bounded report writing on a separate thread.
+use super::refresh::Refresh;
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::{NSButton, NSModalResponseOK, NSSavePanel, NSTextField};
@@ -35,7 +36,12 @@ impl Export {
             completion: RefCell::new(None),
         }
     }
-    pub fn begin(&self, main: MainThreadMarker, snapshot: channelbridge_core::worker::Snapshot) {
+    pub fn begin(
+        &self,
+        main: MainThreadMarker,
+        snapshot: channelbridge_core::worker::Snapshot,
+        refresh: Refresh,
+    ) {
         if !self.button.isEnabled() {
             return;
         }
@@ -89,6 +95,7 @@ impl Export {
                     }
                 });
                 let _ = sender.send(result);
+                refresh.request();
             }) {
             Ok(_) => {
                 *self.completion.borrow_mut() = Some(receiver);

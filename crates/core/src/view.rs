@@ -64,6 +64,11 @@ pub struct AudioDiagnostics {
     pub capture_unavailable_channel: u64,
     pub capture_clock_generation: Option<u64>,
     pub observed_source_speed_ppm: Option<f64>,
+    /// The lowest and the highest speed over one second in this session, without smoothing.
+    pub source_speed_range_ppm: Option<[f64; 2]>,
+    /// The source's clock is further off than the correction can follow. Audio is then lost
+    /// again and again.
+    pub source_beyond_correction: bool,
     pub capture_failed: bool,
     pub output_callbacks: u64,
     pub output_rejected: u64,
@@ -71,11 +76,17 @@ pub struct AudioDiagnostics {
     pub output_priming_callbacks: u64,
     pub output_dropped_lookahead_frames: u64,
     pub output_rendered_frames: u64,
+    /// Rendered frames that did not pass through the resampler, because the virtual device's clock
+    /// follows the source.
+    pub output_copied_frames: u64,
     pub fifo_current_frames: Option<u64>,
     pub fifo_min_frames: Option<u64>,
     pub fifo_max_frames: Option<u64>,
     pub buffered_input_target_frames: u64,
+    /// The offset asked of the virtual device's clock, or the resampler's while no frame is copied.
     pub correction_ppm: Option<f64>,
+    /// The furthest that the virtual device's clock ran outside the offsets asked for.
+    pub virtual_clock_deviation_ppm: Option<f64>,
     /// Latest accepted output block after fades/mute. None means unobserved or invalid;
     /// [None, None] inside Some represents known stereo silence (-infinity).
     pub output_peak_dbfs: Option<[Option<f32>; 2]>,

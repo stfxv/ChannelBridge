@@ -32,14 +32,11 @@ with tarfile.open(sys.argv[1]) as archive:
             sys.exit(f'Unexpected archive entry: {member.name}')
         names.add(str(name))
     for required in ['Cargo.lock', 'README.md', 'THIRD_PARTY_RUST.md',
-                     '.cargo/config.toml', 'scripts/build-rust-app.sh',
-                     'scripts/package-rust-source.sh', 'scripts/verify-rust-source.sh',
-                     'scripts/test-rust.sh', 'scripts/check-rust-style.sh',
-                     'rustfmt.toml', 'clippy.toml', 'tools/rust-style/Cargo.toml',
+                     '.cargo/config.toml', 'rustfmt.toml', 'clippy.toml', 'tools/rust-style/Cargo.toml',
                      'tools/rust-style/Cargo.lock', 'tools/rust-style/src/main.rs',
-                     'verification/Audio.lean', 'verification/Control.lean',
-                     'verification/Table.lean', 'verification/lifecycle.tsv',
-                     'verification/README.md', 'verification/lean-toolchain']:
+                     # A new script or proof must not be left out.
+                     *map(str, pathlib.Path('scripts').glob('[!.]*')),
+                     *map(str, pathlib.Path('verification').glob('[!.]*'))]:
         if required not in names:
             sys.exit(f'Missing required source: {required}')
     print('Rust archive roots and required sources verified')

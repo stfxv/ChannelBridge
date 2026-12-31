@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::{env, fs, process};
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
@@ -121,6 +121,57 @@ impl<'ast> Visit<'ast> for Imports<'_> {
     }
 }
 
+/// In the audio code, a decimal number is a tuning value or a limit. This finds each one that has no
+/// name, and each name without a doc comment that says where the value comes from. Zero, one, two and
+/// their halves are arithmetic. Tests are free.
+#[derive(Default)]
+struct Decimals {
+    findings: Vec<(usize, &'static str)>,
+}
+
+impl Decimals {
+    fn constant(&mut self, attributes: &[syn::Attribute], value: &syn::Expr, line: usize) {
+        let mut inside = Self::default();
+        inside.visit_expr(value);
+        let documented = attributes
+            .iter()
+            .any(|attribute| attribute.path().is_ident("doc"));
+        if !inside.findings.is_empty() && !documented {
+            self.findings.push((line, "undocumented-number"));
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for Decimals {
+    fn visit_item_mod(&mut self, module: &'ast syn::ItemMod) {
+        if !module.ident.to_string().ends_with("tests") {
+            syn::visit::visit_item_mod(self, module);
+        }
+    }
+
+    fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
+        self.constant(&item.attrs, &item.expr, item.ident.span().start().line);
+    }
+
+    fn visit_impl_item_const(&mut self, item: &'ast syn::ImplItemConst) {
+        self.constant(&item.attrs, &item.expr, item.ident.span().start().line);
+    }
+
+    fn visit_lit_float(&mut self, literal: &'ast syn::LitFloat) {
+        let value = literal.base10_parse::<f64>();
+        if !value.is_ok_and(|value| [0.0, 0.5, 1.0, 2.0].contains(&value)) {
+            self.findings
+                .push((literal.span().start().line, "unnamed-number"));
+        }
+    }
+}
+
+#[must_use]
+fn is_audio_source(path: &Path) -> bool {
+    path.parent()
+        .is_some_and(|folder| folder.ends_with("crates/audio/src"))
+}
+
 fn unwrap_lines(tokens: TokenStream, out: &mut Vec<usize>) {
     let tokens: Vec<_> = tokens.into_iter().collect();
     for window in tokens.windows(3) {
@@ -181,6 +232,11 @@ fn main() {
                 return Ok(());
             }
             let mut findings = imports.findings;
+            if is_audio_source(&path) {
+                let mut decimals = Decimals::default();
+                decimals.visit_file(&syn::parse_file(&source)?);
+                findings.extend(decimals.findings);
+            }
             let mut unwraps = Vec::new();
             unwrap_lines(source.parse()?, &mut unwraps);
             findings.extend(unwraps.into_iter().map(|line| (line, "unwrap")));
@@ -203,7 +259,8 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{inspect, rewrite, unwrap_lines};
+    use super::{Decimals, inspect, rewrite, unwrap_lines};
+    use syn::visit::Visit;
 
     #[test]
     fn splits_nested_imports_preserving_visibility_aliases_and_self() {
@@ -240,6 +297,24 @@ mod tests {
     fn poison_rule_requires_an_explicit_poison_error_path() {
         let imports = inspect("fn f() { let _ = Mutex::into_inner; let _ = value.into_inner(); let _ = std::sync::PoisonError::into_inner; }").expect("fixture parses");
         assert_eq!(imports.findings, vec![(1, "poison-into-inner")]);
+    }
+
+    #[test]
+    fn a_decimal_needs_a_name_and_the_name_a_reason() {
+        let source = "/// Chosen.\nconst GAIN: f64 = 0.1;\nconst SLEW: f64 = 0.0002;\nconst HALF: f64 = 0.5;\n\
+            impl A {\n/// Damping.\nconst I: f64 = GAIN * GAIN / 4.0;\n}\n\
+            fn f(x: f64) -> bool {\n(0.998..=1.002).contains(&x) && x < 2.0 }\n\
+            mod tests { fn g() -> f64 { 0.7 } }";
+        let mut decimals = Decimals::default();
+        decimals.visit_file(&syn::parse_file(source).expect("fixture parses"));
+        assert_eq!(
+            decimals.findings,
+            vec![
+                (3, "undocumented-number"),
+                (10, "unnamed-number"),
+                (10, "unnamed-number")
+            ]
+        );
     }
 
     #[test]

@@ -7,22 +7,34 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-struct Slot {
-    stereo: AtomicU64,
+/// Packets in a row that share a generation and an offered length. While neither changes, a
+/// queue has one run, so a steady stream reads and writes no metadata per frame.
+struct Run {
+    /// The queue position of its first frame.
+    start: AtomicU64,
     generation: AtomicU64,
     publication_frames: AtomicUsize,
 }
 struct Shared {
-    frames: Box<[Slot]>,
+    frames: Box<[AtomicU64]>,
+    /// One entry per frame of capacity. Every run but the first unretired one has an unread
+    /// frame, so a new run never overwrites one that the consumer still needs.
+    runs: Box<[Run]>,
     mask: usize,
     write: AtomicU64,
     read: AtomicU64,
+    runs_written: AtomicU64,
+    arrival: AtomicU64,
 }
 pub struct Producer {
     shared: Arc<Shared>,
+    generation: u64,
+    publication_frames: usize,
 }
 pub struct Consumer {
     shared: Arc<Shared>,
+    /// The run that holds the next frame to read, or the one before it.
+    run: u64,
 }
 
 /// Allocates one producer and one consumer before either I/O callback starts.
@@ -35,23 +47,61 @@ pub fn stereo_queue(capacity: usize) -> Option<(Producer, Consumer)> {
     }
     let mut frames = Vec::new();
     frames.try_reserve_exact(capacity).ok()?;
-    frames.extend((0..capacity).map(|_| Slot {
-        stereo: AtomicU64::new(0),
+    frames.extend((0..capacity).map(|_| AtomicU64::new(0)));
+    let mut runs = Vec::new();
+    runs.try_reserve_exact(capacity).ok()?;
+    runs.extend((0..capacity).map(|_| Run {
+        start: AtomicU64::new(0),
         generation: AtomicU64::new(0),
         publication_frames: AtomicUsize::new(0),
     }));
     let shared = Arc::new(Shared {
         frames: frames.into_boxed_slice(),
+        runs: runs.into_boxed_slice(),
         mask: capacity - 1,
         write: AtomicU64::new(0),
         read: AtomicU64::new(0),
+        // Run 0 has generation 0, which no packet has.
+        runs_written: AtomicU64::new(1),
+        arrival: AtomicU64::new(0),
     });
     Some((
         Producer {
             shared: Arc::clone(&shared),
+            generation: 0,
+            publication_frames: 0,
         },
-        Consumer { shared },
+        Consumer { shared, run: 0 },
     ))
+}
+
+impl Shared {
+    /// The slots for `count` frames from `position` on, in order. `count` is at most the capacity.
+    fn slots(&self, position: u64, count: usize) -> impl Iterator<Item = &AtomicU64> {
+        let start = position as usize & self.mask;
+        let first = count.min(self.frames.len() - start);
+        self.frames[start..start + first]
+            .iter()
+            .chain(&self.frames[..count - first])
+    }
+}
+
+/// When the last packet arrived, and how many frames had been queued by then.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Arrival {
+    tick: u64,
+    write: u64,
+}
+impl Arrival {
+    /// More than the largest capacity, so that a difference of two positions is unambiguous.
+    const WRITE_BITS: u32 = 21;
+    const WRITE_MASK: u64 = (1 << Self::WRITE_BITS) - 1;
+
+    /// Both values share a word, because a reader must not pair a new time with an old position.
+    #[must_use]
+    fn pack(self) -> u64 {
+        self.tick << Self::WRITE_BITS | self.write & Self::WRITE_MASK
+    }
 }
 
 impl Producer {
@@ -75,24 +125,38 @@ impl Producer {
         let used = write.wrapping_sub(read) as usize;
         let available = shared.frames.len().saturating_sub(used);
         let count = input.len().min(available);
-        let mut accepted = 0;
-        let accepted_frames = input.iter().take(count);
-        for frame in accepted_frames {
-            let index = write.wrapping_add(accepted as u64) as usize & shared.mask;
-            let Some(slot) = shared.frames.get(index) else {
-                break;
-            };
-            slot.stereo.store(frame.pack(), Ordering::Relaxed);
-            slot.generation.store(generation, Ordering::Relaxed);
-            slot.publication_frames
-                .store(input.len(), Ordering::Relaxed);
-            accepted += 1;
+        if count == 0 {
+            return 0;
+        }
+        if (generation, input.len()) != (self.generation, self.publication_frames) {
+            let index = shared.runs_written.load(Ordering::Relaxed);
+            let run = &shared.runs[index as usize & shared.mask];
+            run.start.store(write, Ordering::Relaxed);
+            run.generation.store(generation, Ordering::Relaxed);
+            run.publication_frames.store(input.len(), Ordering::Relaxed);
+            // Before the frames, so that no frame is visible without its run.
+            shared
+                .runs_written
+                .store(index.wrapping_add(1), Ordering::Release);
+            self.generation = generation;
+            self.publication_frames = input.len();
+        }
+        for (slot, frame) in shared.slots(write, count).zip(input) {
+            slot.store(frame.pack(), Ordering::Relaxed);
         }
         // Publish the complete prefix after all its sample writes.
         shared
             .write
-            .store(write.wrapping_add(accepted as u64), Ordering::Release);
-        accepted
+            .store(write.wrapping_add(count as u64), Ordering::Release);
+        count
+    }
+
+    /// Records when the packet that was just pushed arrived.
+    pub fn stamp(&mut self, tick: u64) {
+        let write = self.shared.write.load(Ordering::Relaxed);
+        self.shared
+            .arrival
+            .store(Arrival { tick, write }.pack(), Ordering::Relaxed);
     }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -108,6 +172,13 @@ pub(crate) struct GenerationView {
     pub pending: usize,
     pub publication_frames: usize,
 }
+/// The part of a run that is still in the queue.
+struct Unread {
+    index: u64,
+    generation: u64,
+    publication_frames: usize,
+    frames: usize,
+}
 impl Consumer {
     #[must_use]
     pub fn capacity(&self) -> usize {
@@ -121,28 +192,83 @@ impl Consumer {
         (write.wrapping_sub(read) as usize).min(self.shared.frames.len())
     }
 
+    /// The runs of the `count` frames from `read` on, oldest first.
+    fn unread(&self, read: u64, count: usize) -> impl Iterator<Item = Unread> {
+        let shared = &*self.shared;
+        let written = shared.runs_written.load(Ordering::Acquire);
+        let mut index = self.run;
+        let mut covered = 0;
+        std::iter::from_fn(move || {
+            while covered < count {
+                // A run ends where the next one starts.
+                let end = if index.wrapping_add(1) == written {
+                    count
+                } else {
+                    let next = &shared.runs[index.wrapping_add(1) as usize & shared.mask];
+                    let start = next.start.load(Ordering::Relaxed);
+                    // A start before `read` wraps around to a huge distance.
+                    let distance = start.wrapping_sub(read);
+                    if distance > shared.frames.len() as u64 {
+                        0
+                    } else {
+                        (distance as usize).min(count)
+                    }
+                };
+                let run = &shared.runs[index as usize & shared.mask];
+                let unread = Unread {
+                    index,
+                    generation: run.generation.load(Ordering::Relaxed),
+                    publication_frames: run.publication_frames.load(Ordering::Relaxed),
+                    frames: end.saturating_sub(covered),
+                };
+                if end < count {
+                    index = index.wrapping_add(1);
+                }
+                if unread.frames != 0 {
+                    covered = end;
+                    return Some(unread);
+                }
+            }
+            None
+        })
+    }
+
     #[must_use]
     pub(crate) fn generation_view(&self, generation: u64) -> GenerationView {
-        let shared = &self.shared;
-        let read = shared.read.load(Ordering::Relaxed);
-        let write = shared.write.load(Ordering::Acquire);
-        let count = (write.wrapping_sub(read) as usize).min(shared.frames.len());
+        let read = self.shared.read.load(Ordering::Relaxed);
         let mut view = GenerationView::default();
-        for offset in 0..count {
-            let index = read.wrapping_add(offset as u64) as usize & shared.mask;
-            let slot = &shared.frames[index];
-            let stored_generation = slot.generation.load(Ordering::Relaxed);
-            if stored_generation > generation {
+        for run in self.unread(read, self.available()) {
+            if run.generation > generation {
                 break;
             }
-            if stored_generation == generation {
-                view.pending += 1;
-                view.publication_frames = view
-                    .publication_frames
-                    .max(slot.publication_frames.load(Ordering::Relaxed));
+            if run.generation == generation {
+                view.pending += run.frames;
+                view.publication_frames = view.publication_frames.max(run.publication_frames);
             }
         }
         view
+    }
+
+    /// How many frames would be queued now if the producer added them one by one. Between two
+    /// packets the queue only shrinks, so its plain length depends on when a caller looks. This
+    /// does not. Returns `None` before the first stamp.
+    ///
+    /// `frames_per_tick` is the producer's rate, and `limit` bounds the frames that are added for
+    /// the time since the last packet.
+    #[must_use]
+    pub(crate) fn level(&self, now_tick: u64, frames_per_tick: f64, limit: f64) -> Option<f64> {
+        let word = self.shared.arrival.load(Ordering::Relaxed);
+        if word == 0 {
+            return None;
+        }
+        let read = self.shared.read.load(Ordering::Relaxed);
+        let queued = word.wrapping_sub(read) & Arrival::WRITE_MASK;
+        // The time lost its upper bits. A callback that starts just before a packet arrives can
+        // read a clock behind the packet's, so a difference in the upper half is negative.
+        let elapsed = (now_tick << Arrival::WRITE_BITS).wrapping_sub(word & !Arrival::WRITE_MASK)
+            as i64
+            >> Arrival::WRITE_BITS;
+        Some(queued as f64 + (elapsed as f64 * frames_per_tick).clamp(-limit, limit))
     }
 
     /// Return the valid prefix. The remainder of output is untouched.
@@ -155,49 +281,50 @@ impl Consumer {
     /// an output callback racing with a control change cannot erase new audio.
     /// Empty output can be used to retire the older prefix during a reset.
     pub fn pop_generation(&mut self, output: &mut [StereoFrame], generation: u64) -> PopResult {
+        let mut result = PopResult::default();
         if generation == 0 {
-            return PopResult::default();
+            return result;
         }
-        let shared = &self.shared;
-        let read = shared.read.load(Ordering::Relaxed);
-        let write = shared.write.load(Ordering::Acquire);
-        let count = (write.wrapping_sub(read) as usize).min(shared.frames.len());
-        let mut received = 0;
-        let mut consumed = 0;
-        let mut discarded = 0;
-        let mut publication_frames = 0;
-        while consumed < count {
-            let index = read.wrapping_add(consumed as u64) as usize & shared.mask;
-            let Some(slot) = shared.frames.get(index) else {
+        let read = self.shared.read.load(Ordering::Relaxed);
+        let mut last = self.run;
+        for run in self.unread(read, self.available()) {
+            if run.generation > generation {
                 break;
-            };
-            let stored_generation = slot.generation.load(Ordering::Relaxed);
-            if stored_generation < generation {
-                consumed += 1;
-                discarded += 1;
+            }
+            if run.generation < generation {
+                last = run.index;
+                result.discarded += run.frames;
                 continue;
             }
-            if stored_generation != generation || received == output.len() {
+            let count = run.frames.min(output.len() - result.received);
+            if count == 0 {
                 break;
             }
-            let Some(frame) = output.get_mut(received) else {
-                break;
-            };
-            *frame = StereoFrame::unpack(slot.stereo.load(Ordering::Relaxed));
-            publication_frames =
-                publication_frames.max(slot.publication_frames.load(Ordering::Relaxed));
-            received += 1;
-            consumed += 1;
+            last = run.index;
+            let position = read.wrapping_add((result.discarded + result.received) as u64);
+            let slots = self.shared.slots(position, count);
+            for (frame, slot) in output[result.received..].iter_mut().zip(slots) {
+                *frame = StereoFrame::unpack(slot.load(Ordering::Relaxed));
+            }
+            result.publication_frames = result.publication_frames.max(run.publication_frames);
+            result.received += count;
         }
+        self.run = last;
+        self.advance(result.discarded + result.received);
+        result
+    }
+
+    /// Drops up to `frames` frames, whatever generation they have.
+    pub(crate) fn skip(&mut self, frames: usize) {
+        self.advance(frames.min(self.available()));
+    }
+
+    fn advance(&mut self, frames: usize) {
         // Reclaim slots only after the consumer has copied the entire prefix.
-        shared
+        let read = self.shared.read.load(Ordering::Relaxed);
+        self.shared
             .read
-            .store(read.wrapping_add(consumed as u64), Ordering::Release);
-        PopResult {
-            received,
-            discarded,
-            publication_frames,
-        }
+            .store(read.wrapping_add(frames as u64), Ordering::Release);
     }
 }
 

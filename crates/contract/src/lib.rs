@@ -10,6 +10,10 @@ pub const DIAGNOSTICS_SELECTOR: u32 = u32::from_be_bytes(*b"cbst");
 pub const DRIVER_IDENTITY_SELECTOR: u32 = u32::from_be_bytes(*b"cbid");
 pub const DRIVER_IDENTITY_MAX_BYTES: usize = 64;
 pub const DIAGNOSTICS_BYTES: usize = 48;
+/// The speed of the virtual device's clock, as `ClockOffset` bytes. Drivers up to 0.6.2 lack it.
+pub const CLOCK_SELECTOR: u32 = u32::from_be_bytes(*b"cbck");
+/// Frames between two zero timestamps of the driver. AudioServerPlugIn.h asks for at least 10,923.
+pub const ZERO_TIMESTAMP_PERIOD: u32 = 16_384;
 pub const TEST_DEVICE_UID: &str = "ChannelBridge_Rust_Test_UID";
 pub const TEST_DEVICE_NAME: &str = "ChannelBridge Mic (Rust Test)";
 pub const TEST_DRIVER_BUNDLE_ID: &str = "local.channelbridge.rust.driver.test";
@@ -146,6 +150,34 @@ impl DriverCounters {
     }
 }
 
+/// How much faster than its nominal rate the virtual device's clock runs, in parts per billion.
+/// The driver accepts up to 2,000,000 either way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClockOffset {
+    pub ppb: i32,
+}
+impl ClockOffset {
+    const VERSION: u32 = 1;
+
+    /// A native-endian `u32` version, and the offset as `i32`.
+    #[must_use]
+    pub fn encode(self) -> [u8; 8] {
+        let mut bytes = [0; 8];
+        bytes[..4].copy_from_slice(&Self::VERSION.to_ne_bytes());
+        bytes[4..].copy_from_slice(&self.ppb.to_ne_bytes());
+        bytes
+    }
+
+    /// Returns `None` for another size or version.
+    #[must_use]
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let ppb = bytes.strip_prefix(&Self::VERSION.to_ne_bytes())?;
+        Some(Self {
+            ppb: i32::from_ne_bytes(ppb.try_into().ok()?),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,5 +220,19 @@ mod tests {
             DriverCounters::decode(&[0; 49]),
             Err(DiagnosticError::Size(49))
         );
+    }
+
+    #[test]
+    fn clock_offset_round_trips_and_rejects_another_layout() {
+        for ppb in [0, -1, 1_234_567, i32::MIN, i32::MAX] {
+            let offset = ClockOffset { ppb };
+            assert_eq!(ClockOffset::decode(&offset.encode()), Some(offset));
+        }
+        let mut bytes = ClockOffset { ppb: 5 }.encode();
+        assert_eq!(ClockOffset::decode(&bytes[..7]), None);
+        assert_eq!(ClockOffset::decode(&[&bytes[..], &[0]].concat()), None);
+        bytes[0] ^= 2;
+        assert_eq!(ClockOffset::decode(&bytes), None);
+        assert_eq!(ClockOffset::decode(&[]), None);
     }
 }

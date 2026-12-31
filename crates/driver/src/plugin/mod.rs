@@ -3,13 +3,10 @@ mod properties;
 mod state;
 mod system;
 
-// AudioServerPlugIn.h requires at least 10,923 frames between zero timestamps.
-const ZERO_TIMESTAMP_PERIOD: u32 = 16_384;
-
 #[cfg(test)]
 mod tests {
-    use super::ZERO_TIMESTAMP_PERIOD;
     use channelbridge_audio::device_clock::DeviceClock;
+    use channelbridge_contract::ZERO_TIMESTAMP_PERIOD;
 
     #[test]
     fn zero_timestamp_period_boundaries() {

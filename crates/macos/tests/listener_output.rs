@@ -2,14 +2,17 @@
 //! Assertions read the rendered samples, so they hold for any internal arrangement.
 #![cfg(target_os = "macos")]
 
+use channelbridge_audio::StereoFrame;
 use channelbridge_audio::capture_processor::CaptureProcessor;
 use channelbridge_audio::fifo;
 use channelbridge_audio::meters;
-use channelbridge_audio::output_processor::OutputProcessor;
+use channelbridge_audio::output_processor::{OutputProcessor, OutputTime, SteerableClock};
 use channelbridge_audio::routing::AtomicRouting;
 use channelbridge_audio::routing::Mode;
 use channelbridge_audio::routing::Selection;
+use channelbridge_contract::ZERO_TIMESTAMP_PERIOD;
 use channelbridge_core::worker::OutputGate;
+use channelbridge_driver::DriverAudio;
 use channelbridge_hal_abi as hal_abi;
 use channelbridge_hal_abi::AudioBuffer;
 use channelbridge_hal_abi::AudioBufferList;
@@ -17,6 +20,7 @@ use channelbridge_hal_abi::AudioTimestamp;
 use channelbridge_hal_abi::StreamFormat;
 use channelbridge_macos::buffers::CaptureLayout;
 use channelbridge_macos::capture::CaptureCallback;
+use channelbridge_macos::native_backend::audio_diagnostics;
 use channelbridge_macos::output::OutputCallback;
 use std::f64::consts::TAU;
 use std::sync::Arc;
@@ -25,7 +29,7 @@ type Frame = [f32; 2];
 
 const TICKS_PER_SECOND: u64 = 1_000_000_000;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Schedule {
     rate: u32,
     /// Buffered source frames that the output side aims for.
@@ -36,6 +40,9 @@ struct Schedule {
     offset_ppm: f64,
     /// Delay of the first packet behind an output callback, as a fraction of a packet.
     phase: f64,
+    /// The device's clock follows the source, so that samples pass unchanged. It takes each speed
+    /// at once here. `steered_clock_matrix.rs` has the delays of the driver and of the HAL.
+    steered: bool,
 }
 
 /// Calls both callbacks in the order their devices would.
@@ -50,6 +57,8 @@ struct Player {
     capture_stalled: bool,
     packets: u64,
     blocks: u64,
+    /// The time of the next output callback in seconds.
+    now: f64,
     heard: Vec<Frame>,
 }
 
@@ -81,9 +90,19 @@ impl Player {
         )
         .expect("both clock rates are positive");
         let capture = CaptureCallback::new(layout, processor);
-        let processor =
+        let mut processor =
             OutputProcessor::new(consumer, schedule.rate, schedule.rate, schedule.target)
                 .expect("the target fits the queue and exceeds the filter lookahead");
+        if schedule.steered {
+            let clock = SteerableClock {
+                ticks_per_second: TICKS_PER_SECOND,
+                period_frames: ZERO_TIMESTAMP_PERIOD,
+                offset_ppb: 0,
+            };
+            processor = processor
+                .steering(schedule.rate, clock)
+                .expect("equal nominal rates can be steered");
+        }
         let gate = OutputGate::default();
         let output = OutputCallback::new(processor, Arc::clone(&routing))
             .expect("callback storage fits in memory")
@@ -99,6 +118,7 @@ impl Player {
             capture_stalled: false,
             packets: 0,
             blocks: 0,
+            now: 0.0,
             heard: Vec::new(),
         };
         player.route(/* sending */ true);
@@ -123,17 +143,24 @@ impl Player {
         let source_rate = rate * (1.0 + self.schedule.offset_ppm * 1e-6);
         let packet = self.schedule.packet as f64;
         let delay = self.schedule.phase * packet / rate;
-        let now = (self.blocks * self.schedule.block as u64) as f64 / rate;
+        let now = self.now;
         while !self.capture_stalled
             && self.delivered() as f64 + packet <= (now - delay) * source_rate
         {
-            self.capture_packet(source_rate, now);
+            self.capture_packet(source_rate, delay);
         }
+        let first = self.blocks * self.schedule.block as u64;
         self.blocks += 1;
-        self.render_block()
+        let speed = 1.0 + f64::from(self.output.wanted_offset_ppb().unwrap_or(0)) * 1e-9;
+        self.now += self.schedule.block as f64 / (rate * speed);
+        let now_tick = host_time(now);
+        self.render_block(OutputTime {
+            now_tick,
+            device: Some((first, now_tick)),
+        })
     }
 
-    fn capture_packet(&mut self, source_rate: f64, now: f64) {
+    fn capture_packet(&mut self, source_rate: f64, delay: f64) {
         let first = self.delivered();
         self.packets += 1;
         let mut samples = (first..self.delivered())
@@ -142,17 +169,17 @@ impl Player {
         let input = stereo_buffer(&mut samples);
         let stamp = |seconds: f64| AudioTimestamp {
             sample_time: first as f64,
-            // One second of headroom keeps host time positive.
-            host_time: ((seconds + 1.0) * TICKS_PER_SECOND as f64).round() as u64,
+            host_time: host_time(seconds),
             flags: 3,
             ..Default::default()
         };
         let captured = stamp(first as f64 / source_rate);
+        let arrived = stamp(self.delivered() as f64 / source_rate + delay);
         // SAFETY: The descriptor covers `samples`, which outlives this call with both timestamps.
-        unsafe { self.capture.process(&input, &stamp(now), &captured) };
+        unsafe { self.capture.process(&input, &arrived, &captured) };
     }
 
-    fn render_block(&mut self) -> &[Frame] {
+    fn render_block(&mut self, time: OutputTime) -> &[Frame] {
         let start = self.heard.len();
         // The callback must overwrite whatever the device buffer held.
         self.heard
@@ -160,9 +187,7 @@ impl Player {
         let block = &mut self.heard[start..];
         let mut output = stereo_buffer(block);
         // SAFETY: The descriptor covers `block`, borrowed exclusively for this call.
-        unsafe {
-            self.output.process(&mut output, /* source_speed */ None)
-        };
+        unsafe { self.output.process(&mut output, Some(time)) };
         assert!(
             block.iter().flatten().all(|sample| sample.is_finite()),
             "every callback fills its whole buffer"
@@ -173,6 +198,11 @@ impl Player {
     fn delivered(&self) -> u64 {
         self.packets * self.schedule.packet as u64
     }
+}
+
+fn host_time(seconds: f64) -> u64 {
+    // One second of headroom keeps it positive.
+    ((seconds + 1.0) * TICKS_PER_SECOND as f64).round() as u64
 }
 
 fn selection() -> Selection {
@@ -229,51 +259,90 @@ const VOICE: Schedule = Schedule {
     block: 512,
     offset_ppm: 0.0,
     phase: 0.5,
+    steered: false,
 };
+
+/// Through the resampler, and with a clock that follows the source.
+const BOTH_WAYS: [Schedule; 2] = [
+    VOICE,
+    Schedule {
+        steered: true,
+        ..VOICE
+    },
+];
 
 #[test]
 fn listener_hears_a_ramp_when_muting_and_unmuting() {
-    // Blocks shorter than the ramp let a mute change land in the middle of one.
-    let mut player = Player::new(Schedule { block: 48, ..VOICE }, constant);
-    player.play(60);
-    let muted = player.heard.len();
-    assert!(all_at(&player.heard[muted - 1..], LEVEL));
+    for voice in BOTH_WAYS {
+        // Blocks shorter than the ramp let a mute change land in the middle of one.
+        let mut player = Player::new(Schedule { block: 48, ..voice }, constant);
+        player.play(60);
+        let muted = player.heard.len();
+        assert!(all_at(&player.heard[muted - 1..], LEVEL));
 
-    player.gate.set_muted(true);
-    player.play(20);
-    assert!(all_silent(&player.heard[muted + RAMP_FRAMES..]));
+        player.gate.set_muted(true);
+        player.play(20);
+        assert!(all_silent(&player.heard[muted + RAMP_FRAMES..]));
 
-    let unmuted = player.heard.len();
-    player.gate.set_muted(false);
-    player.play(20);
-    assert!(all_at(&player.heard[unmuted + RAMP_FRAMES..], LEVEL));
+        let unmuted = player.heard.len();
+        player.gate.set_muted(false);
+        player.play(20);
+        assert!(all_at(&player.heard[unmuted + RAMP_FRAMES..], LEVEL));
 
-    for muted in [true, false, true, false] {
-        player.gate.set_muted(muted);
-        player.play(1);
+        for muted in [true, false, true, false] {
+            player.gate.set_muted(muted);
+            player.play(1);
+        }
+        let steepest = steepest_ramp(&player.heard[muted - 1..]);
+        assert!(steepest < 1.01, "gain moved {steepest} times the ramp");
     }
-    let steepest = steepest_ramp(&player.heard[muted - 1..]);
-    assert!(steepest < 1.01, "gain moved {steepest} times the ramp");
 }
 
 #[test]
 fn listener_hears_a_ramp_on_start_and_silence_after_stop() {
-    let mut player = Player::new(VOICE, constant);
-    player.play(6);
-    let stopped = player.heard.len();
-    assert!(all_at(&player.heard[stopped - 1..], LEVEL));
+    for voice in BOTH_WAYS {
+        let mut player = Player::new(voice, constant);
+        player.play(6);
+        let stopped = player.heard.len();
+        assert!(all_at(&player.heard[stopped - 1..], LEVEL));
 
-    // Stop may cut the signal at once, so only the silence after a ramp's length is required.
-    player.route(/* sending */ false);
-    player.play(4);
-    assert!(all_silent(&player.heard[stopped + RAMP_FRAMES..]));
+        // Stop may cut the signal at once, so only the silence after a ramp's length is required.
+        player.route(/* sending */ false);
+        player.play(4);
+        assert!(all_silent(&player.heard[stopped + RAMP_FRAMES..]));
 
-    let restarted = player.heard.len();
-    player.route(/* sending */ true);
-    player.play(6);
-    assert!(all_at(&player.heard[player.heard.len() - 1..], LEVEL));
-    for started in [&player.heard[..stopped], &player.heard[restarted - 1..]] {
-        let steepest = steepest_ramp(started);
+        let restarted = player.heard.len();
+        player.route(/* sending */ true);
+        player.play(6);
+        assert!(all_at(&player.heard[player.heard.len() - 1..], LEVEL));
+        for started in [&player.heard[..stopped], &player.heard[restarted - 1..]] {
+            let steepest = steepest_ramp(started);
+            assert!(
+                steepest < ONSET_RINGING,
+                "gain moved {steepest} times the ramp"
+            );
+        }
+    }
+}
+
+#[test]
+fn listener_hears_a_ramp_into_and_out_of_a_shortage() {
+    for voice in BOTH_WAYS {
+        let mut player = Player::new(voice, constant);
+        player.play(6);
+        assert!(all_at(&player.heard[player.heard.len() - 1..], LEVEL));
+
+        // This schedule leaves more than one ramp of audio in the last block before the shortage.
+        player.capture_stalled = true;
+        player.play(5);
+        assert!(all_silent(
+            &player.heard[player.heard.len() - voice.block..]
+        ));
+
+        player.capture_stalled = false;
+        player.play(4);
+        assert!(all_at(&player.heard[player.heard.len() - 1..], LEVEL));
+        let steepest = steepest_ramp(&player.heard);
         assert!(
             steepest < ONSET_RINGING,
             "gain moved {steepest} times the ramp"
@@ -282,39 +351,83 @@ fn listener_hears_a_ramp_on_start_and_silence_after_stop() {
 }
 
 #[test]
-fn listener_hears_a_ramp_into_and_out_of_a_shortage() {
-    let mut player = Player::new(VOICE, constant);
-    player.play(6);
-    assert!(all_at(&player.heard[player.heard.len() - 1..], LEVEL));
-
-    // This schedule leaves more than one ramp of audio in the last block before the shortage.
-    player.capture_stalled = true;
-    player.play(5);
-    assert!(all_silent(
-        &player.heard[player.heard.len() - VOICE.block..]
-    ));
-
-    player.capture_stalled = false;
-    player.play(4);
-    assert!(all_at(&player.heard[player.heard.len() - 1..], LEVEL));
-    let steepest = steepest_ramp(&player.heard);
-    assert!(
-        steepest < ONSET_RINGING,
-        "gain moved {steepest} times the ramp"
-    );
+fn listener_hears_each_input_on_its_own_side() {
+    for voice in BOTH_WAYS {
+        let left_only: fn(u64) -> Frame = |_| [0.5, 0.0];
+        let right_only: fn(u64) -> Frame = |_| [0.0, 0.5];
+        for source in [left_only, right_only] {
+            let mut player = Player::new(voice, source);
+            player.play(6);
+            assert!(all_at(
+                &player.heard[player.heard.len() - voice.block..],
+                source(0)
+            ));
+        }
+    }
 }
 
+/// Every pattern of bits that a finite sample can have, in an order that never repeats within a run.
+fn any_bits(frame: u64) -> Frame {
+    let mixed = (frame + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    [mixed as u32, (mixed >> 32) as u32].map(|bits| {
+        let sample = f32::from_bits(bits);
+        if sample.is_finite() { sample } else { -0.0 }
+    })
+}
+
+/// Follows the samples from the input device to an application that records the virtual microphone.
 #[test]
-fn listener_hears_each_input_on_its_own_side() {
-    let left_only: fn(u64) -> Frame = |_| [0.5, 0.0];
-    let right_only: fn(u64) -> Frame = |_| [0.0, 0.5];
-    for source in [left_only, right_only] {
-        let mut player = Player::new(VOICE, source);
-        player.play(6);
-        assert!(all_at(
-            &player.heard[player.heard.len() - VOICE.block..],
-            source(0)
-        ));
+fn a_recording_has_the_bits_of_the_source() {
+    const RECORDED: usize = 480;
+    for rate in [44_100, 48_000, 192_000] {
+        for (packet, block) in [(512, 512), (480, 128), (4096, 512)] {
+            for offset_ppm in [-1000.0, 0.0, 1000.0] {
+                let schedule = Schedule {
+                    rate,
+                    target: rate as usize * 16 / 1000,
+                    packet,
+                    block,
+                    offset_ppm,
+                    phase: 0.5,
+                    steered: true,
+                };
+                let mut player = Player::new(schedule, any_bits);
+                let driver = DriverAudio::new(65_536).expect("the capacity of the real driver");
+                let mut recording = Vec::<StereoFrame>::new();
+                for first in (0..5 * rate as usize).step_by(block) {
+                    let mix: Vec<_> = player
+                        .next_block()
+                        .iter()
+                        .map(|&[left, right]| StereoFrame::new(left, right))
+                        .collect();
+                    assert_eq!(driver.write(first as f64, &mix).valid, block);
+                    while recording.len() + RECORDED <= first + block {
+                        let mut frames = [StereoFrame::SILENCE; RECORDED];
+                        let read = driver.read(recording.len() as f64, &mut frames);
+                        assert_eq!(read.missing, 0);
+                        recording.extend(frames);
+                    }
+                }
+                let bits = |[left, right]: Frame| [left.to_bits(), right.to_bits()];
+                let started = recording
+                    .iter()
+                    .position(|frame| *frame != StereoFrame::SILENCE)
+                    .expect("sending is on");
+                let heard = &recording[started + RAMP_FRAMES..];
+                let frame = |frame: &StereoFrame| bits([frame.left, frame.right]);
+                let source = (0..rate.into())
+                    .find(|&source| bits(any_bits(source)) == frame(&heard[0]))
+                    .unwrap_or_else(|| {
+                        panic!("the first sample is not the source's: {schedule:?}")
+                    });
+                let changed = (source..)
+                    .zip(heard)
+                    .position(|(source, heard)| bits(any_bits(source)) != frame(heard));
+                assert_eq!(changed, None, "{schedule:?}");
+            }
+        }
     }
 }
 
@@ -327,6 +440,7 @@ const LONG_RUN: Schedule = Schedule {
     block: 8,
     offset_ppm: 0.0,
     phase: 0.5,
+    steered: false,
 };
 const TONE_PERIOD: u64 = 16;
 const TONE_LEVEL: f64 = 0.5;
@@ -462,6 +576,38 @@ fn listener_hears_a_fast_source_followed_without_a_wide_swing_or_flutter() {
         .sum::<f64>()
         / (followed[followed.len() - 1].seconds - followed[0].seconds);
     assert!(motion < 100.0, "pitch kept moving at {motion} ppm/s");
+}
+
+#[test]
+fn the_window_warns_only_of_a_source_that_the_correction_cannot_follow() {
+    for (offset_ppm, warns) in [
+        (-2300.0, true),
+        (-1900.0, false),
+        (1900.0, false),
+        (2300.0, true),
+    ] {
+        let schedule = Schedule {
+            offset_ppm,
+            packet: 80,
+            block: 80,
+            steered: true,
+            ..LONG_RUN
+        };
+        let mut player = Player::new(schedule, constant);
+        player.play(20 * schedule.rate as usize / schedule.block);
+        let (capture, output) = (player.capture.stats(), player.output.stats());
+        let shown = audio_diagnostics(&capture, &output);
+        assert_eq!(shown.source_beyond_correction, warns, "{offset_ppm} ppm");
+        let [lowest, highest] = shown.source_speed_range_ppm.expect("many seconds passed");
+        assert!((lowest - offset_ppm).abs() < 1.0 && (highest - offset_ppm).abs() < 1.0);
+        let deviation = shown
+            .virtual_clock_deviation_ppm
+            .expect("the clock is steered");
+        assert!(
+            deviation < 1.0,
+            "the clock runs as asked, but {deviation} ppm off"
+        );
+    }
 }
 
 #[test]
